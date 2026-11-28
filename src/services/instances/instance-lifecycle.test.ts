@@ -29,8 +29,9 @@ const calls = {
 
 mock.module("@/clients/docker", () => ({
   findContainerByName: async () => (probeQueue.length ? probeQueue.shift()! : existing),
-  createContainer: async (opts: { obsWsPassword?: string; viewerPassword?: string }) => {
+  createContainer: async (opts: { obsWsPassword?: string; viewerPassword?: string; pluginToken?: string | null }) => {
     calls.createContainer++;
+    containerTokens.push(opts.pluginToken);
     containerPasswords.push({ obsWsPassword: opts.obsWsPassword, viewerPassword: opts.viewerPassword });
     if (createError) throw createError;
     return "new-container";
@@ -77,6 +78,27 @@ mock.module("@/services/storage/obs-config", () => ({
   clearStreamKey: async () => {},
   persistAndRemoveLocalConfig: async () => true,
 }));
+// rest-api's plugin-token routes (SWIRL-221).
+const containerTokens: (string | null | undefined)[] = [];
+let tokenError: Error | null = null;
+let revokeError: Error | null = null;
+const tokenCalls = { issue: 0, revoke: [] as string[] };
+mock.module("@/clients/streamwizard-api/plugin-token", () => ({
+  apiIssuePluginToken: async () => {
+    tokenCalls.issue++;
+    if (tokenError) throw tokenError;
+    return `swlp_token${tokenCalls.issue}`;
+  },
+  apiRevokePluginToken: async (id: string) => {
+    tokenCalls.revoke.push(id);
+    if (revokeError) throw revokeError;
+  },
+}));
+const logged: unknown[][] = [];
+mock.module("@/utils/logger", () => ({
+  log: (...args: unknown[]) => logged.push(args),
+  debug: () => {},
+}));
 mock.module("@/services/storage/plugins", () => ({ syncPlugins: async () => {} }));
 // Both names so the stub matches main (getStreamKey) and the stream-key-scope
 // branch (requireStreamKey) without a rebase-time edit.
@@ -92,6 +114,7 @@ mock.module("./twitch", () => ({
 
 const { restartInstance } = await import("./instance-lifecycle");
 const { isInstanceLocked } = await import("@/utils/instance-lock");
+const { stopInstance } = await import("./stop-instance");
 
 const instance = {
   id: "inst-1",
@@ -117,6 +140,12 @@ beforeEach(() => {
   secrets = { obs_ws_password: "obs-pw", vnc_password: "vnc-pw" };
   secretsError = null;
   containerPasswords.length = 0;
+  containerTokens.length = 0;
+  tokenError = null;
+  revokeError = null;
+  tokenCalls.issue = 0;
+  tokenCalls.revoke = [];
+  logged.length = 0;
   calls.createContainer = 0;
   calls.startContainer = 0;
   calls.removeContainer = [];
@@ -218,4 +247,36 @@ test("missing websocket password: rethrows before any broadcast or side effect",
   expect(calls.lifecycle).toEqual([]);
   expect(calls.pullObsConfig).toBe(0);
   expect(calls.updates).toEqual([]);
+});
+
+test("plugin token: each new container gets a fresh one", async () => {
+  await restartInstance(instance);
+  await restartInstance(instance);
+  expect(containerTokens).toEqual(["swlp_token1", "swlp_token2"]);
+});
+
+test("plugin token: an adopted running container keeps its token", async () => {
+  existing = { id: "live-container", running: true };
+  await restartInstance(instance);
+  expect(tokenCalls.issue).toBe(0);
+});
+
+test("plugin token call fails: the instance still starts, without a token, token never logged", async () => {
+  tokenError = Object.assign(new Error("Request failed with status code 503"), { response: { status: 503 } });
+  const updated = await restartInstance(instance);
+  expect(updated.status).toBe("running");
+  expect(containerTokens).toEqual([null]);
+  expect(logged).toContainEqual([
+    "warn",
+    "plugin token issue failed, starting without plugin token",
+    { instanceId: "inst-1", status: 503 },
+  ]);
+});
+
+test("stop revokes the plugin token; a failed revoke does not block the stop", async () => {
+  revokeError = new Error("rest-api down");
+  const stopped = await stopInstance({ ...instance, container_id: "c1" });
+  expect(stopped.status).toBe("stopped");
+  expect(tokenCalls.revoke).toEqual(["inst-1"]);
+  expect(JSON.stringify(logged)).not.toContain("swlp_");
 });

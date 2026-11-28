@@ -78,6 +78,7 @@ mock.module("@/services/instances/twitch", () => ({
   },
 }));
 mock.module("@/clients/docker", () => ({
+  findContainerByName: async () => null,
   createContainer: async (opts: { obsWsPassword?: string; viewerPassword?: string }) => {
     calls.createContainer++;
     calls.containerPasswords.push({ obsWsPassword: opts.obsWsPassword, viewerPassword: opts.viewerPassword });

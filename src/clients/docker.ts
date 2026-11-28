@@ -81,6 +81,7 @@ export interface CreateContainerOptions {
   resolution: string;
   obsWsPassword: string;
   viewerPassword: string;
+  pluginToken: string | null;
   memory_mb: number;
   cpu_quota: number;
   shm_size: string;
@@ -144,6 +145,7 @@ export async function createContainer(
         resolution: opts.resolution,
         obsWsPassword: opts.obsWsPassword,
         viewerPassword: opts.viewerPassword,
+        pluginToken: opts.pluginToken,
         memory_mb: opts.memory_mb,
         cpu_quota: opts.cpu_quota,
         shmBytes: parseShmSize(opts.shm_size),

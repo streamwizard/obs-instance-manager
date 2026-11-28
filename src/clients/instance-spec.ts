@@ -25,6 +25,9 @@ export interface InstanceRuntime {
   // SELKIES_* vars from the manager's own env, forwarded to Selkies
   // containers as overrides of the defaults below.
   selkiesOverrides: Record<string, string>;
+  // The rest-api base this manager uses (REST_API_URL), handed to the OBS
+  // plugin as SWL_API_URL.
+  apiUrl: string;
 }
 
 export const DEFAULT_IMAGE = "ghcr.io/streamwizard/obs-cloud-container:latest";
@@ -62,6 +65,7 @@ export function runtimeFromEnv(env: Record<string, string | undefined> = process
     configBase: env.OBS_CONFIG_BASE || "/data/obs-configs",
     pluginsDir: env.PLUGINS_PATH || "/data/obs-plugins",
     selkiesOverrides,
+    apiUrl: env.REST_API_URL || "",
   };
 }
 
@@ -74,6 +78,9 @@ export interface ContainerSpecInput {
   // named vnc_password there); the proxy adds it as the Authorization
   // header, so it never reaches the browser.
   viewerPassword: string;
+  // Fresh per container (SWIRL-221); null when rest-api could not issue one.
+  // entrypoint.sh moves it into a file and unsets the variable.
+  pluginToken: string | null;
   memory_mb: number;
   cpu_quota: number;
   shmBytes: number;
@@ -144,6 +151,7 @@ export function buildContainerSpec(input: ContainerSpecInput, rt: InstanceRuntim
     ...selkiesEnv(resolution, rt.selkiesOverrides),
     // After the overrides, so a node's own SELKIES_* env can't replace it.
     `SELKIES_BASIC_AUTH_PASSWORD=${viewerPassword}`,
+    ...(input.pluginToken ? [`SWL_PLUGIN_TOKEN=${input.pluginToken}`, `SWL_API_URL=${rt.apiUrl}`] : []),
   ];
 
   const exposedPorts = [SELKIES_PORT_INTERNAL, OBS_WS_PORT_INTERNAL];

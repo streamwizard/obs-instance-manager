@@ -6,7 +6,8 @@ import { refreshNodeInstances } from "@/services/cache/instance-cache";
 import { restartInstance } from "@/services/instances/instance-lifecycle";
 import { trackInstanceEvent } from "@/services/metrics/influx-metrics";
 import { RESTART_STAGGER_MS } from "@/utils/constants";
-import { isInstanceContainer } from "@/utils/container-name";
+import { adoptOrRemoveContainer } from "@/services/docker/adopt";
+import { instanceIdFromContainerName, isInstanceContainer } from "@/utils/container-name";
 import { debug, log } from "@/utils/logger";
 
 // Boot-time reconciliation: cross-checks running OBS containers against
@@ -34,9 +35,20 @@ export async function reconcileContainers(nodeId: string): Promise<void> {
   ).filter(isInstanceContainer);
 
   const orphanedContainers: string[] = [];
+  const instanceResults: ReconcileInstanceResult[] = [];
 
   for (const container of dockerContainers) {
     if (!knownContainerIds.has(container.Id)) {
+      // Restarted out-of-band while the manager was down: the row lost its container_id.
+      const id = (container.Names ?? []).map(instanceIdFromContainerName).find((n) => n);
+      const unlinked = nodeInstances.find((i) => i.id === id && !i.container_id);
+      if (unlinked && container.State === "running") {
+        const action = await adoptOrRemoveContainer(unlinked, container.Id, "reconcile");
+        if (action === "adopted") instanceResults.push({ instance_id: unlinked.id, action: "marked_running" });
+        // The row itself is untouched when the container is removed (it stays stopped).
+        if (action === "removed") instanceResults.push({ instance_id: unlinked.id, action: "no_change" });
+        if (action !== "skipped") continue;
+      }
       log("warn", "orphaned container with no matching DB record", {
         containerId: container.Id,
         names: container.Names,
@@ -44,8 +56,6 @@ export async function reconcileContainers(nodeId: string): Promise<void> {
       orphanedContainers.push(container.Id);
     }
   }
-
-  const instanceResults: ReconcileInstanceResult[] = [];
 
   for (const instance of nodeInstances) {
     if (!instance.container_id) continue;
