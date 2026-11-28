@@ -1,0 +1,153 @@
+import { test, expect, mock, beforeEach } from "bun:test";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { join } from "node:path";
+import { tmpdir } from "node:os";
+
+// Import-time env requirements of the transitive module graph.
+process.env.S3_ENDPOINT ??= "http://127.0.0.1:1";
+process.env.NODE_ID ??= "test-node";
+process.env.NODE_API_KEY ??= "test";
+delete process.env.REST_API_URL; // skips the reconcile report POST
+process.env.CONTAINER_RESTART_GRACE_MS = "40";
+const BASE = await mkdtemp(join(tmpdir(), "adopt-test-"));
+process.env.OBS_CONFIG_BASE = BASE;
+
+const ID = "11111111-2222-4333-8444-555555555555";
+const NAME = `obs-instance-${ID}`;
+
+// One mutable row stands in for the database.
+let rows: Record<string, any> = {};
+let containers: any[] = [];
+const calls = { stop: [] as string[], remove: [] as string[], updates: [] as any[], persisted: [] as string[] };
+
+mock.module("@/clients/docker", () => ({
+  docker: { listContainers: async () => containers },
+  isApiStopping: () => false,
+  markApiStopping: () => {},
+  clearApiStopping: () => {},
+  stopContainer: async (id: string) => {
+    calls.stop.push(id);
+  },
+  removeContainer: async (id: string) => {
+    calls.remove.push(id);
+  },
+  getContainerStatus: async () => "running",
+}));
+mock.module("@/clients/streamwizard-api/instances", () => ({
+  getInstanceByIdAdmin: async (id: string) => (rows[id] ? { ...rows[id] } : null),
+  updateInstance: async (id: string, patch: any) => {
+    calls.updates.push(patch);
+    rows[id] = { ...rows[id], ...patch };
+    return rows[id];
+  },
+  updateInstanceByContainerId: async (cid: string, patch: any) => {
+    const row = Object.values(rows).find((r: any) => r.container_id === cid);
+    if (!row) return null;
+    Object.assign(row, patch);
+    return { ...row };
+  },
+}));
+mock.module("@/clients/streamwizard-api/events", () => ({ broadcastLifecycle: () => {} }));
+mock.module("@/clients/streamwizard-api/nodes", () => ({ postReconcileReport: async () => {} }));
+mock.module("@/services/cache/instance-cache", () => ({
+  refreshNodeInstances: async () => Object.values(rows).map((r) => ({ ...r })),
+}));
+mock.module("@/services/instances/instance-lifecycle", () => ({ restartInstance: async () => {} }));
+mock.module("@/services/metrics/influx-metrics", () => ({ trackInstanceEvent: () => {} }));
+mock.module("@/services/obs/obs-event-listener", () => ({ attachInstance: () => {}, detachInstance: () => {} }));
+mock.module("@/services/docker/gpu-recovery", () => ({
+  handleGpuXserverEvent: async () => {},
+  queueIfGpuCorrelated: () => false,
+}));
+mock.module("@/services/storage/obs-config", () => ({
+  persistAndRemoveLocalConfig: async (_u: string, id: string) => {
+    calls.persisted.push(id);
+    await rm(join(BASE, id), { recursive: true, force: true });
+  },
+}));
+
+const { handleContainerDieEvent, handleContainerStartEvent } = await import("./event-listener");
+const { reconcileContainers } = await import("./reconcile");
+
+const event = (Action: string, id: string, exitCode = "143") =>
+  JSON.stringify({ Action, Actor: { ID: id, Attributes: { name: NAME, exitCode } } });
+
+async function writeConfig(): Promise<void> {
+  await mkdir(join(BASE, ID, "obs-studio"), { recursive: true });
+  await writeFile(join(BASE, ID, "obs-studio", "global.ini"), "x");
+}
+
+beforeEach(async () => {
+  rows = { [ID]: { id: ID, user_id: "u1", node_id: "n1", container_id: "old", status: "running" } };
+  containers = [];
+  calls.stop = [];
+  calls.remove = [];
+  calls.updates = [];
+  calls.persisted = [];
+  await rm(join(BASE, ID), { recursive: true, force: true });
+});
+
+test("docker restart: start inside the grace window re-links, die handler keeps the config dir", async () => {
+  await writeConfig();
+
+  const die = handleContainerDieEvent(event("die", "old"));
+  await new Promise((r) => setTimeout(r, 5));
+  expect(rows[ID].container_id).toBeNull();
+
+  // `docker restart` keeps the container id.
+  await handleContainerStartEvent(event("start", "old"));
+  await die;
+
+  expect(rows[ID]).toMatchObject({ container_id: "old", status: "running" });
+  expect(calls.persisted).toEqual([]);
+  expect(await Bun.file(join(BASE, ID, "obs-studio", "global.ini")).exists()).toBe(true);
+});
+
+test("start after the config dir was removed: container stopped and removed, row stays stopped", async () => {
+  rows[ID] = { ...rows[ID], container_id: null, status: "stopped" };
+
+  await handleContainerStartEvent(event("start", "late"));
+
+  expect(calls.stop).toEqual(["late"]);
+  expect(calls.remove).toEqual(["late"]);
+  expect(calls.updates).toEqual([]);
+  expect(rows[ID].status).toBe("stopped");
+});
+
+test("start for an API-started container (container_id set) does nothing", async () => {
+  await handleContainerStartEvent(event("start", "old"));
+
+  expect(calls.updates).toEqual([]);
+  expect(calls.remove).toEqual([]);
+});
+
+test("reconcile adopts a running orphan whose config dir is still there", async () => {
+  await writeConfig();
+  rows[ID] = { ...rows[ID], container_id: null, status: "stopped" };
+  containers = [{ Id: "orphan", Names: [`/${NAME}`], State: "running" }];
+
+  await reconcileContainers("n1");
+
+  expect(rows[ID]).toMatchObject({ container_id: "orphan", status: "running" });
+  expect(calls.remove).toEqual([]);
+});
+
+test("reconcile removes a running orphan whose config dir is gone", async () => {
+  rows[ID] = { ...rows[ID], container_id: null, status: "stopped" };
+  containers = [{ Id: "orphan", Names: [`/${NAME}`], State: "running" }];
+
+  await reconcileContainers("n1");
+
+  expect(calls.remove).toEqual(["orphan"]);
+  expect(rows[ID]).toMatchObject({ container_id: null, status: "stopped" });
+});
+
+test("reconcile only logs an orphan with no DB row", async () => {
+  rows = {};
+  containers = [{ Id: "orphan", Names: [`/${NAME}`], State: "running" }];
+
+  await reconcileContainers("n1");
+
+  expect(calls.remove).toEqual([]);
+  expect(calls.updates).toEqual([]);
+});
