@@ -14,6 +14,7 @@ import { withInstanceLock } from "@/utils/instance-lock";
 import { pullObsConfig, injectObsWsPassword, injectStreamKey } from "@/services/storage/obs-config";
 import { syncPlugins } from "@/services/storage/plugins";
 import { requireStreamKey } from "@/services/instances/twitch";
+import { issuePluginTokenOrNull } from "@/services/instances/plugin-token";
 import type { Instance } from "@/types";
 
 export class InstanceLifecycleError extends Error {}
@@ -115,6 +116,10 @@ async function doRestartInstance(instance: Instance): Promise<Instance> {
   await injectObsWsPassword(instance.id, obsWsPassword);
   if (streamKey) await injectStreamKey(instance.id, streamKey);
 
+  // A new container gets a new token, which kills the old one. Only here, on
+  // the create path: an adopted running container keeps the token it has.
+  const pluginToken = await issuePluginTokenOrNull(instance.id);
+
   let containerId: string | null = null;
   try {
     containerId = await createContainer({
@@ -123,6 +128,7 @@ async function doRestartInstance(instance: Instance): Promise<Instance> {
       resolution: instance.resolution,
       obsWsPassword,
       viewerPassword,
+      pluginToken,
       memory_mb: instance.memory_mb,
       cpu_quota: instance.cpu_quota,
       shm_size: instance.shm_size,

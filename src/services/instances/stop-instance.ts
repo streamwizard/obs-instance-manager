@@ -1,6 +1,7 @@
 import { clearApiStopping, markApiStopping, removeContainer, stopContainer } from "@/clients/docker";
 import { updateInstance } from "@/clients/streamwizard-api/instances";
 import { broadcastLifecycle } from "@/clients/streamwizard-api/events";
+import { apiRevokePluginToken } from "@/clients/streamwizard-api/plugin-token";
 import { clearStreamKey, persistAndRemoveLocalConfig } from "@/services/storage/obs-config";
 import { withInstanceLock } from "@/utils/instance-lock";
 import { debug, log } from "@/utils/logger";
@@ -32,6 +33,12 @@ export async function stopInstance(instance: Instance): Promise<Instance> {
 
       await removeContainer(containerId).catch((e) =>
         debug("docker", `remove failed for ${id}: ${(e as Error).message}`)
+      );
+
+      // The container is gone, so is the token's only holder. A failure only
+      // leaves a token nobody has; the next start replaces it.
+      await apiRevokePluginToken(id).catch((e: any) =>
+        log("warn", "plugin token revoke failed", { instanceId: id, status: e?.response?.status ?? null })
       );
 
       const result = await updateInstance(id, { container_id: null, status: "stopped" });
