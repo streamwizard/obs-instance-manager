@@ -64,6 +64,7 @@ mock.module("@/services/storage/obs-config", () => ({
     calls.persisted.push(id);
     await rm(join(BASE, id), { recursive: true, force: true });
   },
+  removeLocalConfig: (id: string) => rm(join(BASE, id), { recursive: true, force: true }),
 }));
 
 const { handleContainerDieEvent, handleContainerStartEvent } = await import("./event-listener");
@@ -75,6 +76,13 @@ const event = (Action: string, id: string, exitCode = "143") =>
 async function writeConfig(): Promise<void> {
   await mkdir(join(BASE, ID, "obs-studio"), { recursive: true });
   await writeFile(join(BASE, ID, "obs-studio", "global.ini"), "x");
+  await writeFile(join(BASE, ID, ".sync-manifest.json"), "{}");
+}
+
+// What Docker recreates for a removed bind source, plus a blank OBS writing into it.
+async function writeBlankDir(): Promise<void> {
+  await mkdir(join(BASE, ID, "obs-studio"), { recursive: true });
+  await writeFile(join(BASE, ID, "obs-studio", "global.ini"), "blank");
 }
 
 beforeEach(async () => {
@@ -105,6 +113,7 @@ test("docker restart: start inside the grace window re-links, die handler keeps 
 
 test("start after the config dir was removed: container stopped and removed, row stays stopped", async () => {
   rows[ID] = { ...rows[ID], container_id: null, status: "stopped" };
+  await writeBlankDir();
 
   await handleContainerStartEvent(event("start", "late"));
 
@@ -112,6 +121,18 @@ test("start after the config dir was removed: container stopped and removed, row
   expect(calls.remove).toEqual(["late"]);
   expect(calls.updates).toEqual([]);
   expect(rows[ID].status).toBe("stopped");
+  expect(await Bun.file(join(BASE, ID, "obs-studio", "global.ini")).exists()).toBe(false);
+});
+
+test("die then delete during the grace period: config is not pushed", async () => {
+  await writeConfig();
+
+  const die = handleContainerDieEvent(event("die", "old"));
+  await new Promise((r) => setTimeout(r, 5));
+  rows = {};
+  await die;
+
+  expect(calls.persisted).toEqual([]);
 });
 
 test("start for an API-started container (container_id set) does nothing", async () => {
@@ -134,12 +155,14 @@ test("reconcile adopts a running orphan whose config dir is still there", async 
 
 test("reconcile removes a running orphan whose config dir is gone", async () => {
   rows[ID] = { ...rows[ID], container_id: null, status: "stopped" };
+  await writeBlankDir();
   containers = [{ Id: "orphan", Names: [`/${NAME}`], State: "running" }];
 
   await reconcileContainers("n1");
 
   expect(calls.remove).toEqual(["orphan"]);
   expect(rows[ID]).toMatchObject({ container_id: null, status: "stopped" });
+  expect(await Bun.file(join(BASE, ID)).exists()).toBe(false);
 });
 
 test("reconcile only logs an orphan with no DB row", async () => {

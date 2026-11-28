@@ -166,7 +166,8 @@ export async function handleContainerDieEvent(rawLine: string): Promise<void> {
   await new Promise((resolve) => setTimeout(resolve, CONTAINER_RESTART_GRACE_MS));
   await withInstanceLock(updated.id, async () => {
     const current = await getInstanceByIdAdmin(updated.id);
-    if (current?.container_id) {
+    // No row: deleted during the grace period, destroyInstance already cleaned up.
+    if (!current || current.container_id) {
       debug("docker", `skipping config push after exit for ${updated.id}, it was restarted`);
       return;
     }
