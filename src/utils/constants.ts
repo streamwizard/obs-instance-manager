@@ -37,3 +37,8 @@ export const OBS_EVENT_RESYNC_INTERVAL_MS = 60 * 1000;
 // recovery), so a node coming back after an outage doesn't slam the GPU/CPU
 // with N simultaneous OBS launches.
 export const RESTART_STAGGER_MS = 3000;
+
+// How long the die handler waits before pushing and removing an instance's
+// local config, so an out-of-band `docker restart` can re-link its container
+// (services/docker/adopt.ts) before the bind-mounted dir disappears.
+export const CONTAINER_RESTART_GRACE_MS = Number(process.env.CONTAINER_RESTART_GRACE_MS) || 15 * 1000;
