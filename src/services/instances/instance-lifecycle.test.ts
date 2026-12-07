@@ -17,6 +17,7 @@ let existing: Existing = null;
 // between the pre-create probe and the post-failure probe.
 let probeQueue: Existing[] = [];
 let createError: Error | null = null;
+let statusAtPull: unknown;
 const calls = {
   createContainer: 0,
   startContainer: 0,
@@ -70,6 +71,7 @@ mock.module("@/services/cache/instance-secrets-cache", () => ({
 mock.module("@/services/storage/obs-config", () => ({
   pullObsConfig: async () => {
     calls.pullObsConfig++;
+    statusAtPull = calls.updates.at(-1)?.status;
   },
   injectObsWsPassword: async () => {
     calls.injectObsWsPassword++;
@@ -160,8 +162,14 @@ test("no existing container: creates, starts, marks running", async () => {
   expect(updated.status).toBe("running");
   expect(calls.createContainer).toBe(1);
   expect(calls.startContainer).toBe(1);
-  expect(calls.updates).toEqual([{ container_id: "new-container", status: "running" }]);
+  expect(calls.updates).toEqual([{ status: "creating" }, { container_id: "new-container", status: "running" }]);
   expect(calls.lifecycle).toEqual(["starting", "started"]);
+});
+
+test("a fresh start is \"creating\" before the slow config pull, so status readers see it starting", async () => {
+  statusAtPull = undefined;
+  await restartInstance(instance);
+  expect(statusAtPull).toBe("creating");
 });
 
 test("running container already exists: adopts it without touching config", async () => {
@@ -188,7 +196,7 @@ test("stale exited container: removed, then a fresh one is created", async () =>
 test("create fails and nothing is running: marks error and rethrows", async () => {
   createError = new Error("docker down");
   await expect(restartInstance(instance)).rejects.toThrow("docker down");
-  expect(calls.updates).toEqual([{ status: "error" }]);
+  expect(calls.updates).toEqual([{ status: "creating" }, { status: "error" }]);
   expect(calls.lifecycle).toEqual(["starting", "error"]);
 });
 
@@ -201,7 +209,7 @@ test("create fails but a running container appeared: adopts instead of marking e
   expect(updated.status).toBe("running");
   expect(updated.container_id).toBe("winner");
   expect(calls.createContainer).toBe(1);
-  expect(calls.updates).toEqual([{ container_id: "winner", status: "running" }]);
+  expect(calls.updates).toEqual([{ status: "creating" }, { container_id: "winner", status: "running" }]);
   expect(calls.lifecycle).not.toContain("error");
 });
 

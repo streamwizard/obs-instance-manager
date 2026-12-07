@@ -84,44 +84,49 @@ async function doRestartInstance(instance: Instance): Promise<Instance> {
   // throw here as a failed start.
   const streamKey = await requireStreamKey(instance.user_id);
 
+  // "creating" from here until running or error, so status readers (the
+  // phone's GET /api/live/cloud-obs) see "starting" through the slow config
+  // pull and boot. Everything after this sits in the try below so no failure
+  // can leave the row in "creating" (boot reconcile clears a crash's leftover).
+  await updateInstance(instance.id, { status: "creating" });
   // Leading-edge signal: the box is coming up. Lets other devices show
   // "Starting…" during the provisioning/boot wait instead of nothing.
   broadcastLifecycle(instance.id, "starting");
 
-  if (existing) {
-    // Exited/dead leftover (crash mid-start, stop that never got to remove).
-    // Clear it so createContainer below doesn't fail on the name.
-    log("warn", "removing stale non-running container before start", {
-      instanceId: instance.id,
-      containerId: existing.id,
-    });
-    await removeContainer(existing.id);
-  }
-
-  await Promise.all([
-    pullObsConfig(instance.user_id, instance.id, instance.config_template ?? undefined).catch((e) =>
-      log("warn", "obs config pull failed, starting with empty config", {
-        instanceId: instance.id,
-        error: (e as Error).message,
-      })
-    ),
-    syncPlugins().catch((e) =>
-      log("warn", "plugin sync failed, starting with existing local plugins", {
-        instanceId: instance.id,
-        error: (e as Error).message,
-      })
-    ),
-  ]);
-
-  await injectObsWsPassword(instance.id, obsWsPassword);
-  if (streamKey) await injectStreamKey(instance.id, streamKey);
-
-  // A new container gets a new token, which kills the old one. Only here, on
-  // the create path: an adopted running container keeps the token it has.
-  const pluginToken = await issuePluginTokenOrNull(instance.id);
-
   let containerId: string | null = null;
   try {
+    if (existing) {
+      // Exited/dead leftover (crash mid-start, stop that never got to remove).
+      // Clear it so createContainer below doesn't fail on the name.
+      log("warn", "removing stale non-running container before start", {
+        instanceId: instance.id,
+        containerId: existing.id,
+      });
+      await removeContainer(existing.id);
+    }
+
+    await Promise.all([
+      pullObsConfig(instance.user_id, instance.id, instance.config_template ?? undefined).catch((e) =>
+        log("warn", "obs config pull failed, starting with empty config", {
+          instanceId: instance.id,
+          error: (e as Error).message,
+        })
+      ),
+      syncPlugins().catch((e) =>
+        log("warn", "plugin sync failed, starting with existing local plugins", {
+          instanceId: instance.id,
+          error: (e as Error).message,
+        })
+      ),
+    ]);
+
+    await injectObsWsPassword(instance.id, obsWsPassword);
+    if (streamKey) await injectStreamKey(instance.id, streamKey);
+
+    // A new container gets a new token, which kills the old one. Only here, on
+    // the create path: an adopted running container keeps the token it has.
+    const pluginToken = await issuePluginTokenOrNull(instance.id);
+
     containerId = await createContainer({
       instanceId: instance.id,
       containerName: instance.container_name,
