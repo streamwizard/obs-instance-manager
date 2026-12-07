@@ -35,6 +35,7 @@ export async function reconcileContainers(nodeId: string): Promise<void> {
   ).filter(isInstanceContainer);
 
   const orphanedContainers: string[] = [];
+  const adopted = new Set<string>();
   const instanceResults: ReconcileInstanceResult[] = [];
 
   for (const container of dockerContainers) {
@@ -44,7 +45,10 @@ export async function reconcileContainers(nodeId: string): Promise<void> {
       const unlinked = nodeInstances.find((i) => i.id === id && !i.container_id);
       if (unlinked && container.State === "running") {
         const action = await adoptOrRemoveContainer(unlinked, container.Id, "reconcile");
-        if (action === "adopted") instanceResults.push({ instance_id: unlinked.id, action: "marked_running" });
+        if (action === "adopted") {
+          adopted.add(unlinked.id);
+          instanceResults.push({ instance_id: unlinked.id, action: "marked_running" });
+        }
         // The row itself is untouched when the container is removed (it stays stopped).
         if (action === "removed") instanceResults.push({ instance_id: unlinked.id, action: "no_change" });
         if (action !== "skipped") continue;
@@ -58,9 +62,29 @@ export async function reconcileContainers(nodeId: string): Promise<void> {
   }
 
   for (const instance of nodeInstances) {
-    if (!instance.container_id) continue;
+    if (!instance.container_id) {
+      // A create or start the manager died in (it runs before the server, so
+      // none is in flight): no container came of it, so it can't stay "creating".
+      if (instance.status === "creating" && !adopted.has(instance.id)) {
+        await updateInstance(instance.id, { status: "error" });
+        broadcastLifecycle(instance.id, "error");
+        log("warn", "instance stuck creating without a container, marked error", { instanceId: instance.id });
+        instanceResults.push({ instance_id: instance.id, action: "marked_error" });
+      }
+      continue;
+    }
 
     const status = await getContainerStatus(instance.container_id);
+    // Same as above, with a stale container_id: a start the manager died in
+    // whose container isn't running (exited, or Docker can't say) ends in error.
+    // not_found is handled with every other status below.
+    if (instance.status === "creating" && (status === "stopped" || status === "unknown")) {
+      await updateInstance(instance.id, { status: "error" });
+      broadcastLifecycle(instance.id, "error");
+      log("warn", "instance stuck creating with a container that isn't running, marked error", { instanceId: instance.id });
+      instanceResults.push({ instance_id: instance.id, action: "marked_error" });
+      continue;
+    }
     if (status === "unknown") continue;
 
     if (status === "not_found" && instance.status === "running") {

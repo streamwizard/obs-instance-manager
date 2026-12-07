@@ -18,6 +18,7 @@ const NAME = `obs-instance-${ID}`;
 // One mutable row stands in for the database.
 let rows: Record<string, any> = {};
 let containers: any[] = [];
+let containerStatus = "running";
 const calls = { stop: [] as string[], remove: [] as string[], updates: [] as any[], persisted: [] as string[] };
 
 mock.module("@/clients/docker", () => ({
@@ -31,7 +32,7 @@ mock.module("@/clients/docker", () => ({
   removeContainer: async (id: string) => {
     calls.remove.push(id);
   },
-  getContainerStatus: async () => "running",
+  getContainerStatus: async () => containerStatus,
 }));
 mock.module("@/clients/streamwizard-api/instances", () => ({
   getInstanceByIdAdmin: async (id: string) => (rows[id] ? { ...rows[id] } : null),
@@ -88,6 +89,7 @@ async function writeBlankDir(): Promise<void> {
 beforeEach(async () => {
   rows = { [ID]: { id: ID, user_id: "u1", node_id: "n1", container_id: "old", status: "running" } };
   containers = [];
+  containerStatus = "running";
   calls.stop = [];
   calls.remove = [];
   calls.updates = [];
@@ -173,4 +175,31 @@ test("reconcile only logs an orphan with no DB row", async () => {
 
   expect(calls.remove).toEqual([]);
   expect(calls.updates).toEqual([]);
+});
+
+test("reconcile marks a start the manager died in (creating, no container) as error", async () => {
+  rows[ID] = { ...rows[ID], container_id: null, status: "creating" };
+
+  await reconcileContainers("n1");
+
+  expect(rows[ID]).toMatchObject({ container_id: null, status: "error" });
+});
+
+test("reconcile leaves a creating row whose container it just adopted running", async () => {
+  await writeConfig();
+  rows[ID] = { ...rows[ID], container_id: null, status: "creating" };
+  containers = [{ Id: "orphan", Names: [`/${NAME}`], State: "running" }];
+
+  await reconcileContainers("n1");
+
+  expect(rows[ID]).toMatchObject({ container_id: "orphan", status: "running" });
+});
+
+test("reconcile marks a creating row whose container exited as error", async () => {
+  rows[ID] = { ...rows[ID], container_id: "exited", status: "creating" };
+  containerStatus = "stopped";
+
+  await reconcileContainers("n1");
+
+  expect(rows[ID]).toMatchObject({ container_id: "exited", status: "error" });
 });
