@@ -174,3 +174,21 @@ test("reconcile only logs an orphan with no DB row", async () => {
   expect(calls.remove).toEqual([]);
   expect(calls.updates).toEqual([]);
 });
+
+test("reconcile marks a start the manager died in (creating, no container) as error", async () => {
+  rows[ID] = { ...rows[ID], container_id: null, status: "creating" };
+
+  await reconcileContainers("n1");
+
+  expect(rows[ID]).toMatchObject({ container_id: null, status: "error" });
+});
+
+test("reconcile leaves a creating row whose container it just adopted running", async () => {
+  await writeConfig();
+  rows[ID] = { ...rows[ID], container_id: null, status: "creating" };
+  containers = [{ Id: "orphan", Names: [`/${NAME}`], State: "running" }];
+
+  await reconcileContainers("n1");
+
+  expect(rows[ID]).toMatchObject({ container_id: "orphan", status: "running" });
+});
