@@ -75,6 +75,16 @@ export async function reconcileContainers(nodeId: string): Promise<void> {
     }
 
     const status = await getContainerStatus(instance.container_id);
+    // Same as above, with a stale container_id: a start the manager died in
+    // whose container isn't running (exited, or Docker can't say) ends in error.
+    // not_found is handled with every other status below.
+    if (instance.status === "creating" && (status === "stopped" || status === "unknown")) {
+      await updateInstance(instance.id, { status: "error" });
+      broadcastLifecycle(instance.id, "error");
+      log("warn", "instance stuck creating with a container that isn't running, marked error", { instanceId: instance.id });
+      instanceResults.push({ instance_id: instance.id, action: "marked_error" });
+      continue;
+    }
     if (status === "unknown") continue;
 
     if (status === "not_found" && instance.status === "running") {
