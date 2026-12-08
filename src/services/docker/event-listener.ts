@@ -11,6 +11,7 @@ import { withInstanceLock } from "@/utils/instance-lock";
 import { debug, log } from "@/utils/logger";
 import type { InstanceStatus } from "@/types";
 import { instanceIdFromContainerName } from "@/utils/container-name";
+import { isPeer, peersFromEnv, rejoinInstanceNetworks } from "@/clients/instance-network";
 
 const EVENT_RECONNECT_DELAY_MS = 5000;
 
@@ -50,6 +51,9 @@ export function startEventListener(): void {
           );
           handleObsSceneWatchEvent(line).catch((e) =>
             debug("docker", `failed to handle obs scene watch event: ${e?.message ?? e}`)
+          );
+          handlePeerStartEvent(line).catch((e) =>
+            log("warn", "instance networks not rejoined after peer start", { error: e?.message ?? String(e) })
           );
         }
       });
@@ -94,6 +98,16 @@ async function handleObsSceneWatchEvent(rawLine: string): Promise<void> {
   const instance = await getInstanceByIdAdmin(instanceId);
   if (!instance) return;
   attachInstance(instance);
+}
+
+// A recreated manager or shared container (rest-api, ingest) is on none of the
+// per-instance networks any more: join it to all of them again.
+export async function handlePeerStartEvent(rawLine: string): Promise<void> {
+  const event = JSON.parse(rawLine);
+  if (event.Action !== "start" || !event.Actor?.ID) return;
+  const peers = peersFromEnv();
+  if (!isPeer(peers, { Id: event.Actor.ID, Names: [event.Actor.Attributes?.name ?? ""] })) return;
+  await rejoinInstanceNetworks(docker, peers);
 }
 
 // A start the API did not do (row has no container_id): an out-of-band

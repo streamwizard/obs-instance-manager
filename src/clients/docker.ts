@@ -160,7 +160,7 @@ export async function createContainer(
       instanceRuntime,
     ),
   ).catch(async (err) => {
-    await removeInstanceNetwork(docker, networkName);
+    await removeInstanceNetwork(docker, networkName, networkPeers);
     throw err;
   });
 
@@ -200,7 +200,7 @@ export async function removeContainer(containerId: string): Promise<void> {
     .catch(() => [] as string[]);
   await container.remove({ force: true });
   // removeInstanceNetwork skips networks without our label (e.g. plain obs-net).
-  for (const name of networks) await removeInstanceNetwork(docker, name);
+  for (const name of networks) await removeInstanceNetwork(docker, name, networkPeers);
 }
 
 // Exact-name lookup. Docker's `name` filter is a substring match and

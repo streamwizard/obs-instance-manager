@@ -32,6 +32,18 @@ export function peersFromEnv(env: Record<string, string | undefined> = process.e
 const statusOf = (err: any): number | undefined => err?.statusCode;
 const alreadyConnected = (err: any) =>
   statusOf(err) === 409 || (statusOf(err) === 403 && /already exists/i.test(err?.message ?? ""));
+const notConnected = (err: any) =>
+  statusOf(err) === 404 || (statusOf(err) === 403 && /is not connected/i.test(err?.message ?? ""));
+
+/** True when a listContainers() entry is the manager or a shared container. */
+export function isPeer(peers: NetworkPeers, container: { Id: string; Names?: string[] }): boolean {
+  const names = (container.Names ?? []).map((n) => n.replace(/^\//, ""));
+  return (
+    container.Id.startsWith(peers.manager) ||
+    names.includes(peers.manager) ||
+    names.some((n) => peers.shared.includes(n))
+  );
+}
 
 async function connect(docker: Docker, network: string, container: string): Promise<void> {
   try {
@@ -73,21 +85,26 @@ export async function ensureInstanceNetwork(
   } catch (err) {
     if (statusOf(err) !== 404) throw err;
     // shortcut: Docker's default address pool holds ~30 bridge networks per host; set default-address-pools in daemon.json before a node runs more instances than that.
-    await docker.createNetwork({
-      Name: name,
-      Driver: "bridge",
-      CheckDuplicate: true,
-      Labels: { [INSTANCE_NETWORK_LABEL]: instanceId },
-    });
+    await docker
+      .createNetwork({
+        Name: name,
+        Driver: "bridge",
+        CheckDuplicate: true,
+        Labels: { [INSTANCE_NETWORK_LABEL]: instanceId },
+      })
+      .catch((createErr: any) => {
+        // Created concurrently since the inspect: reuse it.
+        if (statusOf(createErr) !== 409) throw createErr;
+      });
   }
   await connectPeers(docker, name, peers);
   return name;
 }
 
-// Best-effort: disconnects whatever is still attached (manager, shared
-// containers) and removes the network. Only touches networks carrying our
-// label, never fails.
-export async function removeInstanceNetwork(docker: Docker, name: string): Promise<void> {
+// Best-effort: disconnects the manager and shared containers and removes the
+// network. Only touches networks carrying our label, leaves a network alone
+// while any other container (an instance) is still attached, never fails.
+export async function removeInstanceNetwork(docker: Docker, name: string, peers: NetworkPeers): Promise<void> {
   try {
     const network = docker.getNetwork(name);
     let info: any;
@@ -98,9 +115,15 @@ export async function removeInstanceNetwork(docker: Docker, name: string): Promi
       throw err;
     }
     if (!info?.Labels?.[INSTANCE_NETWORK_LABEL]) return;
-    for (const id of Object.keys(info.Containers ?? {})) {
-      await network.disconnect({ Container: id, Force: true }).catch((err: any) => {
-        if (statusOf(err) !== 404) throw err;
+    // all: a stopped container keeps its endpoint config but is not in info.Containers.
+    const attached = await docker.listContainers({ all: true, filters: { network: [name] } });
+    if (attached.some((c) => !isPeer(peers, c))) {
+      log("warn", "instance network still has a non-peer container, not removed", { network: name });
+      return;
+    }
+    for (const c of attached) {
+      await network.disconnect({ Container: c.Id, Force: true }).catch((err: any) => {
+        if (!notConnected(err)) throw err;
       });
     }
     await network.remove().catch((err: any) => {
@@ -127,7 +150,18 @@ export async function reconcileInstanceNetworks(
         log("warn", "instance network peers not reconnected", { network: net.Name, error: (err as Error).message }),
       );
     } else {
-      await removeInstanceNetwork(docker, net.Name);
+      await removeInstanceNetwork(docker, net.Name, peers);
     }
+  }
+}
+
+// A peer container was (re)started: it lost its instance networks with the old
+// container, so rejoin every one. Best-effort.
+export async function rejoinInstanceNetworks(docker: Docker, peers: NetworkPeers): Promise<void> {
+  const networks = await docker.listNetworks({ filters: { label: [INSTANCE_NETWORK_LABEL] } });
+  for (const net of networks) {
+    await connectPeers(docker, net.Name, peers).catch((err) =>
+      log("warn", "instance network peers not rejoined", { network: net.Name, error: (err as Error).message }),
+    );
   }
 }

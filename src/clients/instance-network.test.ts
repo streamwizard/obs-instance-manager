@@ -4,6 +4,7 @@ import {
   ensureInstanceNetwork,
   peersFromEnv,
   reconcileInstanceNetworks,
+  rejoinInstanceNetworks,
   removeInstanceNetwork,
 } from "./instance-network";
 
@@ -29,6 +30,7 @@ const docker: any = {
     },
     disconnect: async ({ Container }: { Container: string }) => {
       calls.push(`disconnect ${name} ${Container}`);
+      if (!nets[name]!.Containers[Container]) throw err(403, `container ${Container} is not connected to network ${name}`);
       delete nets[name]!.Containers[Container];
     },
     remove: async () => {
@@ -39,8 +41,12 @@ const docker: any = {
   }),
   createNetwork: async (opts: any) => {
     calls.push(`create ${opts.Name}`);
+    if (nets[opts.Name]) throw err(409, `network with name ${opts.Name} already exists`);
     nets[opts.Name] = { Labels: opts.Labels, Containers: {} };
   },
+  // Container ids double as names here.
+  listContainers: async (opts: any) =>
+    Object.keys(nets[opts.filters.network[0]]?.Containers ?? {}).map((Id) => ({ Id, Names: [`/${Id}`] })),
   listNetworks: async (opts: any) => {
     const label = opts.filters.label[0];
     return Object.entries(nets)
@@ -82,14 +88,50 @@ test("a missing shared container is skipped, a missing manager throws", async ()
 
 test("remove disconnects remaining peers, then removes the network", async () => {
   await ensureInstanceNetwork(docker, "obs-net", "i1", peers);
-  await removeInstanceNetwork(docker, "obs-net-i1");
+  await removeInstanceNetwork(docker, "obs-net-i1", peers);
   expect(nets["obs-net-i1"]).toBeUndefined();
 });
 
+test("remove leaves a network alone while a non-peer container is attached", async () => {
+  await ensureInstanceNetwork(docker, "obs-net", "i1", peers);
+  nets["obs-net-i1"]!.Containers["obs-instance-i1"] = {};
+  await removeInstanceNetwork(docker, "obs-net-i1", peers);
+  expect(nets["obs-net-i1"]).toBeDefined();
+  expect(calls.filter((c) => c.startsWith("disconnect"))).toEqual([]);
+});
+
+test("remove tolerates a peer that is already disconnected", async () => {
+  await ensureInstanceNetwork(docker, "obs-net", "i1", peers);
+  const racy = { ...docker, listContainers: async () => [{ Id: "mgr", Names: ["/mgr"] }, { Id: "gone", Names: ["/net"] }] };
+  delete nets["obs-net-i1"]!.Containers.net;
+  delete nets["obs-net-i1"]!.Containers.ingest;
+  await removeInstanceNetwork(racy, "obs-net-i1", peers);
+  expect(nets["obs-net-i1"]).toBeUndefined();
+});
+
+test("a network created concurrently (409) is reused", async () => {
+  const racy = {
+    ...docker,
+    getNetwork: (n: string) => ({ ...docker.getNetwork(n), inspect: async () => { throw err(404); } }),
+  };
+  nets["obs-net-i1"] = { Labels: { [INSTANCE_NETWORK_LABEL]: "i1" }, Containers: {} };
+  expect(await ensureInstanceNetwork(racy, "obs-net", "i1", peers)).toBe("obs-net-i1");
+  expect(Object.keys(nets["obs-net-i1"]!.Containers).sort()).toEqual(["ingest", "mgr", "net"]);
+});
+
+test("rejoin connects a recreated peer to every instance network", async () => {
+  await ensureInstanceNetwork(docker, "obs-net", "a", peers);
+  await ensureInstanceNetwork(docker, "obs-net", "b", peers);
+  existing.add("mgr2");
+  await rejoinInstanceNetworks(docker, { manager: "mgr2", shared: [] });
+  expect(nets["obs-net-a"]!.Containers.mgr2).toBeDefined();
+  expect(nets["obs-net-b"]!.Containers.mgr2).toBeDefined();
+});
+
 test("remove ignores unknown networks and never touches unlabelled ones", async () => {
-  await removeInstanceNetwork(docker, "obs-net-gone");
+  await removeInstanceNetwork(docker, "obs-net-gone", peers);
   nets["obs-net"] = { Labels: {}, Containers: { mgr: {} } };
-  await removeInstanceNetwork(docker, "obs-net");
+  await removeInstanceNetwork(docker, "obs-net", peers);
   expect(nets["obs-net"]).toBeDefined();
   expect(calls).toEqual([]);
 });
@@ -97,7 +139,7 @@ test("remove ignores unknown networks and never touches unlabelled ones", async 
 test("remove failures are swallowed", async () => {
   nets["obs-net-i1"] = { Labels: { [INSTANCE_NETWORK_LABEL]: "i1" }, Containers: {} };
   const broken = { ...docker, getNetwork: (n: string) => ({ ...docker.getNetwork(n), remove: async () => { throw err(500); } }) };
-  await removeInstanceNetwork(broken, "obs-net-i1");
+  await removeInstanceNetwork(broken, "obs-net-i1", peers);
 });
 
 test("reconcile reconnects live instances and removes orphaned networks", async () => {
@@ -106,6 +148,9 @@ test("reconcile reconnects live instances and removes orphaned networks", async 
   // The manager container was recreated: the new one is not on the network yet.
   const fresh = { manager: "mgr2", shared: peers.shared };
   existing.add("mgr2");
+  // Docker drops a removed container's endpoints.
+  existing.delete("mgr");
+  for (const n of Object.values(nets)) delete n.Containers.mgr;
 
   await reconcileInstanceNetworks(docker, new Set(["live"]), fresh);
 
