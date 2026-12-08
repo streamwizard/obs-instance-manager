@@ -91,8 +91,12 @@ async function verifyWith(token: string, node: Node): Promise<NodeTokenClaims> {
   if (role !== "user" && role !== "admin") throw new errors.JWTClaimValidationFailed("unknown role", payload, "role");
   if (iid !== undefined && typeof iid !== "string") throw new errors.JWTClaimValidationFailed("bad iid", payload, "iid");
   // Each signer may only mint the roles and scopes its job needs (node-token-policy.ts).
-  const signer = protectedHeader.kid ? keys.find((k) => k.kid === protectedHeader.kid) : undefined;
-  if (!signerAllows(signer?.svc, role, scope as NodeTokenScope)) {
+  // Exactly one key with that kid, so svc can't come from a different key than
+  // the one that verified the signature (duplicate kids, a use:"enc" twin).
+  const kid = protectedHeader.kid;
+  const matches = typeof kid === "string" ? keys.filter((k) => k.kid === kid) : [];
+  const signer = matches.length === 1 ? matches[0] : undefined;
+  if (!signer || !signerAllows(signer.svc, role, scope as NodeTokenScope)) {
     throw new errors.JWTClaimValidationFailed("role or scope not allowed for this signer", payload, "scope");
   }
 

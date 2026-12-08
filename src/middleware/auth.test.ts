@@ -203,6 +203,25 @@ describe("node tokens", () => {
     expect((await call(await sign(keyNoSvc))).status).toBe(401);
   });
 
+  it("refuses a token whose kid is missing or matches more than one key", async () => {
+    // A second key under keyA's kid claiming to be web-admin must not lend its svc.
+    const twin = { ...keyAdmin.publicJwk, kid: keyA.publicJwk.kid };
+    cachedKeys = [...cachedKeys, twin];
+    expect((await call(await sign(keyA))).status).toBe(401);
+    cachedKeys = liveKeys;
+
+    const now = Math.floor(Date.now() / 1000);
+    const noKid = await new SignJWT({ scope: "instances:control", role: "user", iid: "i-42" })
+      .setProtectedHeader({ alg: "EdDSA" })
+      .setIssuer(ISSUER)
+      .setAudience("node-a")
+      .setSubject("user-1")
+      .setIssuedAt(now)
+      .setExpirationTime(now + 60)
+      .sign(keyA.privateKey);
+    expect((await call(noKid)).status).toBe(401);
+  });
+
   it("accepts admin scopes from the web-admin key", async () => {
     const token = await sign(keyAdmin, { scope: "admin:instances", role: "admin", iid: "" });
     expect((await call(token, "/admin/instances", "GET")).status).toBe(200);
