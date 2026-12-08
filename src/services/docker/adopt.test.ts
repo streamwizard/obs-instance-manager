@@ -22,7 +22,7 @@ let containerStatus = "running";
 const calls = { stop: [] as string[], remove: [] as string[], updates: [] as any[], persisted: [] as string[] };
 
 mock.module("@/clients/docker", () => ({
-  docker: { listContainers: async () => containers },
+  docker: { listContainers: async () => containers, listNetworks: async () => [] },
   isApiStopping: () => false,
   markApiStopping: () => {},
   clearApiStopping: () => {},

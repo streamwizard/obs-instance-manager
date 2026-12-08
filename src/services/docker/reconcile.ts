@@ -9,6 +9,7 @@ import { RESTART_STAGGER_MS } from "@/utils/constants";
 import { adoptOrRemoveContainer } from "@/services/docker/adopt";
 import { instanceIdFromContainerName, isInstanceContainer } from "@/utils/container-name";
 import { debug, log } from "@/utils/logger";
+import { peersFromEnv, reconcileInstanceNetworks } from "@/clients/instance-network";
 
 // Boot-time reconciliation: cross-checks running OBS containers against
 // the DB so a restarted API process doesn't operate on stale state (e.g.
@@ -33,6 +34,13 @@ export async function reconcileContainers(nodeId: string): Promise<void> {
       filters: { name: ["obs-instance-"] },
     })
   ).filter(isInstanceContainer);
+
+  const liveIds = new Set(
+    dockerContainers.flatMap((c) => (c.Names ?? []).map(instanceIdFromContainerName)).filter((id): id is string => !!id)
+  );
+  await reconcileInstanceNetworks(docker, liveIds, peersFromEnv()).catch((err) =>
+    log("warn", "instance network reconcile failed", { error: (err as Error).message })
+  );
 
   const orphanedContainers: string[] = [];
   const adopted = new Set<string>();

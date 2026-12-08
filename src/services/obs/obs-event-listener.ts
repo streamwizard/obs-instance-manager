@@ -16,7 +16,7 @@ import type { Instance } from "@/types";
 // carries the streamwizard-obs-stats plugin's OutputStats vendor event, which
 // services/obs/output-stats.ts persists as stream-quality metrics.
 //
-// This lives on the node and talks container-to-container over obs-net, which
+// This lives on the node and talks container-to-container over the instance network, which
 // is the whole point: the product promise is that the streamer's computer is
 // off once OBS is set up, so nothing here may depend on a browser, panel or VNC
 // session being open. (Watching the blind obsws proxy in services/proxy/ws-proxy.ts

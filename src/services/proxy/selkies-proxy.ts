@@ -12,7 +12,7 @@ import { MessageRateLimiter } from "@/utils/rate-limit";
 import { debug, log } from "@/utils/logger";
 
 // Reverse proxy for the Selkies web viewer running inside an instance
-// container (port 8080 on obs-net). Mounted at /instances/:id/selkies/* and
+// container (port 8080 on its instance network). Mounted at /instances/:id/selkies/* and
 // /admin/instances/:id/selkies/*. The Selkies client builds every URL
 // relative to its own page path, so serving it under this prefix needs no
 // rewriting.
@@ -37,8 +37,8 @@ import { debug, log } from "@/utils/logger";
 // sandbox CSP and nosniff, so they stay data even if a browser opens one.
 //
 // Selkies itself keeps basic auth on, with the instance's own password
-// (rest-api's vnc_password): every instance shares obs-net, so without it one
-// container could reach another tenant's desktop. This proxy adds that
+// (rest-api's vnc_password): every instance network is shared with the manager
+// and the OBS_SHARED_CONTAINERS, and older instances may still share obs-net. This proxy adds that
 // Authorization header upstream; the browser never sees the password.
 
 const CONNECT_TIMEOUT_MS = 10_000;
