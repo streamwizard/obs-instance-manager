@@ -28,6 +28,8 @@ export interface ObsCommandResult {
   ok: boolean;
   response?: unknown;
   error?: string;
+  /** obs-websocket request status code (e.g. 600 ResourceNotFound) when OBS refused the request. */
+  code?: number;
 }
 
 export class ObsCommandError extends Error {
@@ -112,7 +114,9 @@ export async function executeObsCommands(instance: Instance, commands: ObsComman
           const response = await obs.call(cmd.request as any, cmd.params as any);
           results.push({ ok: true, response: response ?? {} });
         } catch (err) {
-          results.push({ ok: false, error: (err as Error).message });
+          // OBSWebSocketError carries the numeric request status; other errors have no (numeric) code.
+          const code = (err as { code?: unknown }).code;
+          results.push({ ok: false, error: (err as Error).message, ...(typeof code === "number" ? { code } : {}) });
         }
       }
       debug("obs-command", `executed ${commands.length} command(s) on ${instance.container_name}`);
