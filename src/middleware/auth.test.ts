@@ -12,14 +12,19 @@ interface TestKey {
   publicJwk: JWK;
 }
 
-async function makeKey(): Promise<TestKey> {
+// svc: the signer the key belongs to (node-token-policy.ts); null = no svc member.
+async function makeKey(svc: string | null = "web-streamwizard"): Promise<TestKey> {
   const { privateKey, publicKey } = await generateKeyPair("EdDSA", { crv: "Ed25519", extractable: true });
   const jwk = await exportJWK(publicKey);
-  return { privateKey, publicJwk: { ...jwk, kid: await calculateJwkThumbprint(jwk), alg: "EdDSA" } };
+  const publicJwk: JWK = { ...jwk, kid: await calculateJwkThumbprint(jwk), alg: "EdDSA" };
+  return { privateKey, publicJwk: svc ? ({ ...publicJwk, svc } as JWK) : publicJwk };
 }
 
 let keyA: TestKey;
 let keyB: TestKey;
+let keyAdmin: TestKey;
+let keyRest: TestKey;
+let keyNoSvc: TestKey;
 let liveKeys: JWK[] = [];
 let cachedKeys: JWK[] = [];
 let refreshCalls = 0;
@@ -50,6 +55,8 @@ app.post("/instances/:id/start", requireScope("instances:control"), (c) =>
   c.json({ userId: c.get("userId"), scope: c.get("nodeToken")?.scope ?? null }),
 );
 app.get("/instances", requireScope("instances:read"), (c) => c.json({ ok: true }));
+app.delete("/instances/:id", requireScope("instances:delete"), (c) => c.json({ ok: true }));
+app.get("/admin/instances", requireScope("admin:instances"), (c) => c.json({ ok: true }));
 
 // A route reached without a node token (e.g. mounted before authMiddleware).
 const noToken = new Hono<{ Variables: AppVariables }>();
@@ -90,11 +97,14 @@ function call(token: string, path = "/instances/i-42/start", method = "POST", ta
 beforeAll(async () => {
   keyA = await makeKey();
   keyB = await makeKey();
+  keyAdmin = await makeKey("web-admin");
+  keyRest = await makeKey("rest-api");
+  keyNoSvc = await makeKey(null);
 });
 
 beforeEach(() => {
-  liveKeys = [keyA.publicJwk];
-  cachedKeys = [keyA.publicJwk];
+  liveKeys = [keyA.publicJwk, keyAdmin.publicJwk, keyRest.publicJwk, keyNoSvc.publicJwk];
+  cachedKeys = [...liveKeys];
   refreshCalls = 0;
   resetNodeTokenState();
 });
@@ -153,7 +163,7 @@ describe("node tokens", () => {
 
   it("refuses a token for a different action", async () => {
     expect((await call(await sign(keyA, { scope: "files" }))).status).toBe(403);
-    expect((await call(await sign(keyA, { scope: "admin:instances", role: "admin" }))).status).toBe(403);
+    expect((await call(await sign(keyAdmin, { scope: "admin:instances", role: "admin" }))).status).toBe(403);
   });
 
   it("refuses a token for a different instance, or for none", async () => {
@@ -167,7 +177,7 @@ describe("node tokens", () => {
   });
 
   it("picks up a rotated key with one refresh", async () => {
-    liveKeys = [keyA.publicJwk, keyB.publicJwk];
+    liveKeys = [...liveKeys, keyB.publicJwk];
     expect((await call(await sign(keyB))).status).toBe(200);
     expect(refreshCalls).toBe(1);
     // Now cached: no further refresh.
@@ -180,6 +190,23 @@ describe("node tokens", () => {
     expect((await call(await sign(stranger))).status).toBe(401);
     expect((await call(await sign(stranger))).status).toBe(401);
     expect(refreshCalls).toBe(1);
+  });
+
+  it("refuses roles and scopes the signing key's service may not issue", async () => {
+    // web-streamwizard may not sign admin tokens.
+    expect((await call(await sign(keyA, { role: "admin" }))).status).toBe(401);
+    // rest-api may only control instances.
+    expect((await call(await sign(keyRest))).status).toBe(200);
+    expect((await call(await sign(keyA, { scope: "instances:delete" }), "/instances/i-42", "DELETE")).status).toBe(200);
+    expect((await call(await sign(keyRest, { scope: "instances:delete" }), "/instances/i-42", "DELETE")).status).toBe(401);
+    // A key without svc signs nothing.
+    expect((await call(await sign(keyNoSvc))).status).toBe(401);
+  });
+
+  it("accepts admin scopes from the web-admin key", async () => {
+    const token = await sign(keyAdmin, { scope: "admin:instances", role: "admin", iid: "" });
+    expect((await call(token, "/admin/instances", "GET")).status).toBe(200);
+    expect((await call(await sign(keyAdmin, { scope: "instances:control" }))).status).toBe(401);
   });
 
   it("rejects every node token until keys are provisioned", async () => {

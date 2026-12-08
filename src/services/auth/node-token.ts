@@ -2,6 +2,7 @@ import { createLocalJWKSet, decodeJwt, errors, jwtVerify } from "jose";
 import { getCachedNode, refreshNode } from "@/services/cache/node-cache";
 import { debug } from "@/utils/logger";
 import type { Node } from "@/types";
+import { signerAllows } from "./node-token-policy";
 
 // Node tokens: the short-lived credential web-admin and web-streamwizard sign
 // for each call to this node, in place of the user's Supabase session JWT. A
@@ -73,7 +74,7 @@ async function verifyWith(token: string, node: Node): Promise<NodeTokenClaims> {
   const keys = node.node_token_jwks?.keys;
   if (!keys?.length) throw new errors.JWKSNoMatchingKey("no node token keys provisioned");
 
-  const { payload } = await jwtVerify(token, createLocalJWKSet({ keys }), {
+  const { payload, protectedHeader } = await jwtVerify(token, createLocalJWKSet({ keys }), {
     issuer: NODE_TOKEN_ISSUER,
     audience: node.id,
     algorithms: ["EdDSA"],
@@ -89,6 +90,11 @@ async function verifyWith(token: string, node: Node): Promise<NodeTokenClaims> {
   }
   if (role !== "user" && role !== "admin") throw new errors.JWTClaimValidationFailed("unknown role", payload, "role");
   if (iid !== undefined && typeof iid !== "string") throw new errors.JWTClaimValidationFailed("bad iid", payload, "iid");
+  // Each signer may only mint the roles and scopes its job needs (node-token-policy.ts).
+  const signer = protectedHeader.kid ? keys.find((k) => k.kid === protectedHeader.kid) : undefined;
+  if (!signerAllows(signer?.svc, role, scope as NodeTokenScope)) {
+    throw new errors.JWTClaimValidationFailed("role or scope not allowed for this signer", payload, "scope");
+  }
 
   return { userId: sub, scope: scope as NodeTokenScope, instanceId: iid ?? null, role };
 }
