@@ -23,7 +23,7 @@ export const NODE_TOKEN_SCOPES = [
   "ws-ticket",
   "admin:instances",
   "admin:ws-ticket",
-  // rest-api signs this one for POST /obs/instances/:id/command (SWIRL-419).
+  // rest-api signs this one for POST /obs/instances/:id/ws-ticket (SWIRL-431).
   "obs:command",
 ] as const;
 
