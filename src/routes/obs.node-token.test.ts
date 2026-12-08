@@ -12,7 +12,7 @@ process.env.NODE_ID ??= "node-a";
 process.env.REST_API_URL ??= "http://127.0.0.1:1";
 process.env.NODE_API_KEY ??= "test";
 
-let publicJwk: JWK;
+let publicJwk: JWK & { svc?: string };
 let privateKey: CryptoKey;
 const node = () => ({ id: "node-a", node_token_jwks: { keys: [publicJwk] } }) as Node;
 mock.module("@/services/cache/node-cache", () => ({
@@ -107,7 +107,7 @@ beforeAll(async () => {
   const kp = await generateKeyPair("EdDSA", { crv: "Ed25519", extractable: true });
   privateKey = kp.privateKey;
   const jwk = await exportJWK(kp.publicKey);
-  publicJwk = { ...jwk, kid: await calculateJwkThumbprint(jwk), alg: "EdDSA" };
+  publicJwk = { ...jwk, kid: await calculateJwkThumbprint(jwk), alg: "EdDSA", svc: "rest-api" };
 });
 
 beforeEach(() => {
@@ -136,9 +136,9 @@ test("instance owned by someone else: 403, no command runs", async () => {
   expect(obsCalls).toEqual([]);
 });
 
-test("token with another scope or an admin role: 403", async () => {
+test("token with another scope: 403; an admin role the rest-api key may not sign: 401", async () => {
   expect((await call(await sign({ scope: "instances:control" }))).status).toBe(403);
-  expect((await call(await sign({ role: "admin" }))).status).toBe(403);
+  expect((await call(await sign({ role: "admin" }))).status).toBe(401);
   expect(obsCalls).toEqual([]);
 });
 
