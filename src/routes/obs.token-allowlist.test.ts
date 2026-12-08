@@ -3,8 +3,10 @@ import { Hono } from "hono";
 import { calculateJwkThumbprint, exportJWK, generateKeyPair, SignJWT, type JWK } from "jose";
 import type { Node } from "@/types";
 
-// SWIRL-419: an obs:command node token (rest-api for the app) may only list and
-// switch scenes; the auto-switcher's command key keeps the full allowlist.
+// SWIRL-431: the command route is for the auto-switcher's command key only. The
+// command-auth middleware still lets an obs:command node token through (for the
+// ws-ticket route), so the command route itself must refuse it, and never let it
+// fall through to the key's wider allowlist.
 
 process.env.S3_ENDPOINT ??= "http://127.0.0.1:1";
 process.env.NODE_ID ??= "node-a";
@@ -114,22 +116,13 @@ beforeEach(() => {
   resetNodeTokenState();
 });
 
-test("token caller: GetSceneList and SetCurrentProgramScene run", async () => {
-  const res = await call(await sign(), ["GetSceneList", "SetCurrentProgramScene"]);
-  expect(res.status).toBe(200);
-  expect(obsCalls).toEqual(["GetSceneList", "SetCurrentProgramScene"]);
-});
-
-test("token caller: StopStream is 400 before any lookup or OBS connection", async () => {
-  const res = await call(await sign(), ["StopStream"]);
-  expect(res.status).toBe(400);
-  expect(await res.json()).toEqual({ error: "request not allowed: StopStream" });
+test("token caller on the command route: 403, even for a key-allowlisted request", async () => {
+  for (const requests of [["StopStream"], ["GetSceneList"], ["SetCurrentProgramScene"]]) {
+    const res = await call(await sign(), requests);
+    expect(res.status).toBe(403);
+  }
   expect(lookups).toBe(0);
   expect(connects).toBe(0);
-});
-
-test("token caller: one disallowed request in a batch refuses the whole batch", async () => {
-  expect((await call(await sign(), ["GetSceneList", "SetSceneItemEnabled"])).status).toBe(400);
   expect(obsCalls).toEqual([]);
 });
 
@@ -137,4 +130,9 @@ test("command key: StopStream still allowed", async () => {
   const res = await call(COMMAND_KEY, ["StopStream"]);
   expect(res.status).toBe(200);
   expect(obsCalls).toEqual(["StopStream"]);
+});
+
+test("command key: a request outside the key allowlist is 400", async () => {
+  expect((await call(COMMAND_KEY, ["SetProfileParameter"])).status).toBe(400);
+  expect(obsCalls).toEqual([]);
 });
