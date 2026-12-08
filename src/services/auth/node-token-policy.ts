@@ -2,7 +2,8 @@ import type { NodeTokenScope } from "./node-token";
 
 // Which roles and scopes each signer may put in a node token, keyed by the
 // `svc` member of its public JWK (SWIRL-420). A leaked rest-api key can then
-// only control instances, never delete them or act as admin.
+// only control instances and send OBS commands (SWIRL-419), never delete them or act as admin.
+// obs:command is rest-api's alone: web-streamwizard may not sign it.
 // Must match packages/node-token/src/policy.ts in the streamwizard repo.
 export const NODE_TOKEN_POLICY: Record<string, { roles: readonly string[]; scopes: readonly NodeTokenScope[] }> = {
   "web-admin": { roles: ["admin"], scopes: ["admin:instances", "admin:ws-ticket"] },
@@ -10,7 +11,7 @@ export const NODE_TOKEN_POLICY: Record<string, { roles: readonly string[]; scope
     roles: ["user"],
     scopes: ["instances:create", "instances:read", "instances:control", "instances:delete", "files", "ws-ticket"],
   },
-  "rest-api": { roles: ["user"], scopes: ["instances:control"] },
+  "rest-api": { roles: ["user"], scopes: ["instances:control", "obs:command"] },
 };
 
 /** True when a key for this signer may issue a token with this role and scope. */
