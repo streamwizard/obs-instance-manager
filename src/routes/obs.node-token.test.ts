@@ -3,9 +3,9 @@ import { Hono } from "hono";
 import { calculateJwkThumbprint, exportJWK, generateKeyPair, SignJWT, type JWK } from "jose";
 import type { Node } from "@/types";
 
-// SWIRL-419: rest-api drives OBS through POST /obs/instances/:id/command with an
-// obs:command node token for one user and one instance, next to the
-// auto-switcher's command key.
+// SWIRL-431: rest-api mints the app's scoped obs-websocket ticket through
+// POST /obs/instances/:id/ws-ticket with an obs:command node token for one user
+// and one instance. The auto-switcher's command key may not mint one.
 
 process.env.S3_ENDPOINT ??= "http://127.0.0.1:1";
 process.env.NODE_ID ??= "node-a";
@@ -72,8 +72,9 @@ mock.module("@/services/cache/instance-secrets-cache", () => ({
   getInstanceSecrets: async () => ({ obs_ws_password: "pw", vnc_password: "vnc" }),
 }));
 
-const { default: obs } = await import("./obs");
+const { default: obs, resetWsTicketLimiter } = await import("./obs");
 const { resetNodeTokenState } = await import("@/services/auth/node-token");
+const { consumeTicket } = await import("@/services/auth/ws-tickets");
 
 const app = new Hono();
 app.route("/obs", obs);
@@ -95,11 +96,10 @@ function sign(
     .sign(privateKey);
 }
 
-function call(bearer: string, body: unknown = { commands: [{ request: "GetSceneList" }] }) {
-  return app.request("/obs/instances/inst-1/command", {
+function call(bearer: string, id = "inst-1") {
+  return app.request(`/obs/instances/${id}/ws-ticket`, {
     method: "POST",
-    headers: { "content-type": "application/json", authorization: `Bearer ${bearer}` },
-    body: JSON.stringify(body),
+    headers: { authorization: `Bearer ${bearer}` },
   });
 }
 
@@ -115,31 +115,44 @@ beforeEach(() => {
   lookups = 0;
   obsCalls = [];
   resetNodeTokenState();
+  resetWsTicketLimiter();
 });
 
-test("token for the user's own instance runs the commands", async () => {
+test("token for the user's own running instance gets a single-use obsctl ticket", async () => {
   const res = await call(await sign());
   expect(res.status).toBe(200);
-  expect(await res.json()).toEqual({ results: [{ ok: true, response: { ok: "GetSceneList" } }] });
-  expect(obsCalls).toEqual(["GetSceneList"]);
+  const body = (await res.json()) as { ticket: string; expires_in: number };
+  expect(body.expires_in).toBe(30);
+  expect(typeof body.ticket).toBe("string");
+  expect(consumeTicket(body.ticket, "obsws", "inst-1")).toBeNull(); // spent, and the wrong scope anyway
+  const res2 = await call(await sign());
+  const { ticket } = (await res2.json()) as { ticket: string };
+  expect(consumeTicket(ticket, "obsctl", "inst-1")).toMatchObject({ userId: "user-1", scope: "obsctl", instanceId: "inst-1" });
+  expect(consumeTicket(ticket, "obsctl", "inst-1")).toBeNull();
+  expect(obsCalls).toEqual([]);
 });
 
 test("token for another instance: 403 before any lookup", async () => {
   expect((await call(await sign({ iid: "inst-2" }))).status).toBe(403);
+  expect((await call(await sign(), "inst-2")).status).toBe(403);
   expect(lookups).toBe(0);
-  expect(obsCalls).toEqual([]);
 });
 
-test("instance owned by someone else: 403, no command runs", async () => {
+test("instance owned by someone else: 403", async () => {
   mockInstance = { ...mockInstance, user_id: "user-2" };
   expect((await call(await sign())).status).toBe(403);
-  expect(obsCalls).toEqual([]);
+});
+
+test("unknown instance: 404; instance not running: 409", async () => {
+  mockInstance = null;
+  expect((await call(await sign())).status).toBe(404);
+  mockInstance = { id: "inst-1", user_id: "user-1", status: "stopped", container_name: "obs-x" };
+  expect((await call(await sign())).status).toBe(409);
 });
 
 test("token with another scope: 403; an admin role the rest-api key may not sign: 401", async () => {
   expect((await call(await sign({ scope: "instances:control" }))).status).toBe(403);
   expect((await call(await sign({ role: "admin" }))).status).toBe(401);
-  expect(obsCalls).toEqual([]);
 });
 
 test("token without an instance: 403", async () => {
@@ -154,7 +167,6 @@ test("token for another node: 401", async () => {
 test("token older than a minute with a later exp: 401", async () => {
   const now = Math.floor(Date.now() / 1000);
   expect((await call(await sign({ iatOffset: -90, exp: now + 60 }))).status).toBe(401);
-  expect(obsCalls).toEqual([]);
 });
 
 test("expired or garbage token: 401", async () => {
@@ -165,14 +177,15 @@ test("expired or garbage token: 401", async () => {
   expect((await call("not-a-jwt")).status).toBe(401);
 });
 
-test("command key still works", async () => {
-  mockInstance = { ...mockInstance, user_id: "anyone" };
-  expect((await call(COMMAND_KEY)).status).toBe(200);
-  expect(obsCalls).toEqual(["GetSceneList"]);
+test("command key may not mint a ticket: 403", async () => {
+  expect((await call(COMMAND_KEY)).status).toBe(403);
+  expect(lookups).toBe(0);
 });
 
-test("allowlist still applies to token callers", async () => {
-  const res = await call(await sign(), { commands: [{ request: "SetProfileParameter" }] });
-  expect(res.status).toBe(400);
-  expect(obsCalls).toEqual([]);
+test("ticket minting is rate limited per user: 429", async () => {
+  const token = await sign();
+  const statuses: number[] = [];
+  for (let i = 0; i < 31; i++) statuses.push((await call(token)).status);
+  expect(statuses.slice(0, 30).every((s) => s === 200)).toBe(true);
+  expect(statuses[30]).toBe(429);
 });

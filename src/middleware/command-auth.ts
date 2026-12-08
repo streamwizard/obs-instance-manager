@@ -11,9 +11,10 @@ import { isNodeToken, verifyNodeToken } from "@/services/auth/node-token";
 // drive OBS scenes on this one node, never authenticate as the node elsewhere.
 // The plaintext key never lives here; we only ever hold its hash.
 //
-// rest-api (SWIRL-419) instead sends a node token with scope obs:command for one
-// user and one instance. Its claims land on c.var.nodeToken; the route checks
-// that the instance is the token's and belongs to that user.
+// rest-api instead sends a node token with scope obs:command for one user and
+// one instance. Its claims land on c.var.nodeToken. Only the obsctl ws-ticket
+// route (SWIRL-431) accepts it and checks that the instance is the token's and
+// belongs to that user; the command route answers 403 to any node token.
 export async function commandAuthMiddleware(c: Context<{ Variables: AppVariables }>, next: Next) {
   const header = c.req.header("Authorization");
   const token = header?.startsWith("Bearer ") ? header.slice("Bearer ".length) : "";
