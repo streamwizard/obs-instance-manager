@@ -9,6 +9,7 @@ import { RESTART_STAGGER_MS } from "@/utils/constants";
 import { adoptOrRemoveContainer } from "@/services/docker/adopt";
 import { instanceIdFromContainerName, isInstanceContainer } from "@/utils/container-name";
 import { debug, log } from "@/utils/logger";
+import { peersFromEnv, reconcileInstanceNetworks } from "@/clients/instance-network";
 
 // Boot-time reconciliation: cross-checks running OBS containers against
 // the DB so a restarted API process doesn't operate on stale state (e.g.
@@ -18,13 +19,6 @@ import { debug, log } from "@/utils/logger";
 // so a node reboot or manager crash doesn't strand every paying customer's
 // session until an operator notices.
 export async function reconcileContainers(nodeId: string): Promise<void> {
-  // Live read (and boot-time cache warm-up): the process just started, so its
-  // memory is empty by definition — reconcile must see the database's truth.
-  const nodeInstances = await refreshNodeInstances();
-  const knownContainerIds = new Set(
-    nodeInstances.map((i) => i.container_id).filter((id): id is string => !!id)
-  );
-
   // The name filter is a substring match (it also hits this manager's own
   // obs-instance-manager container), so keep only real instance names.
   const dockerContainers = (
@@ -33,6 +27,22 @@ export async function reconcileContainers(nodeId: string): Promise<void> {
       filters: { name: ["obs-instance-"] },
     })
   ).filter(isInstanceContainer);
+
+  // Docker only, before the DB read: a rest-api outage at boot must not leave
+  // running instances unreachable from a recreated manager container.
+  const liveIds = new Set(
+    dockerContainers.flatMap((c) => (c.Names ?? []).map(instanceIdFromContainerName)).filter((id): id is string => !!id)
+  );
+  await reconcileInstanceNetworks(docker, liveIds, peersFromEnv()).catch((err) =>
+    log("warn", "instance network reconcile failed", { error: (err as Error).message })
+  );
+
+  // Live read (and boot-time cache warm-up): the process just started, so its
+  // memory is empty by definition — reconcile must see the database's truth.
+  const nodeInstances = await refreshNodeInstances();
+  const knownContainerIds = new Set(
+    nodeInstances.map((i) => i.container_id).filter((id): id is string => !!id)
+  );
 
   const orphanedContainers: string[] = [];
   const adopted = new Set<string>();

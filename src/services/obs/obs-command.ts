@@ -74,7 +74,7 @@ export function validateObsCommands(commands: unknown): ObsCommand[] {
 }
 
 // Connect-per-call on purpose: switches are rare (a few per stream) and the
-// handshake is <50ms on obs-net, while a pooled socket would need container
+// handshake is <50ms on the instance network, while a pooled socket would need container
 // restart/stop lifecycle handling for no measurable win. All commands in one
 // batch ride a single connection so "switch scene + toggle warning source"
 // stays atomic-ish.

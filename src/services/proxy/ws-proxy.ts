@@ -9,7 +9,7 @@ import { debug, log } from "@/utils/logger";
 const CONNECT_TIMEOUT_MS = 10_000;
 
 // Bridges a browser websocket connection to an instance container's internal
-// obs-websocket port over the shared `obs-net` Docker network. Instance
+// obs-websocket port over the instance's own Docker network. Instance
 // containers publish no host ports, so this proxy is the only path in.
 //
 // Authenticates via a single-use ws-ticket on the URL (?ticket=...), not the
