@@ -78,14 +78,19 @@ const { resetNodeTokenState } = await import("@/services/auth/node-token");
 const app = new Hono();
 app.route("/obs", obs);
 
-function sign(claims: { scope?: string; iid?: string; sub?: string; role?: string; exp?: number } = {}) {
+// iid: "" leaves the claim out.
+function sign(
+  claims: { scope?: string; iid?: string; sub?: string; role?: string; aud?: string; iatOffset?: number; exp?: number } = {},
+) {
   const now = Math.floor(Date.now() / 1000);
-  return new SignJWT({ scope: claims.scope ?? "obs:command", role: claims.role ?? "user", iid: claims.iid ?? "inst-1" })
+  const body: Record<string, unknown> = { scope: claims.scope ?? "obs:command", role: claims.role ?? "user" };
+  if (claims.iid !== "") body.iid = claims.iid ?? "inst-1";
+  return new SignJWT(body)
     .setProtectedHeader({ alg: "EdDSA", kid: publicJwk.kid })
     .setIssuer("streamwizard-node-token")
-    .setAudience("node-a")
+    .setAudience(claims.aud ?? "node-a")
     .setSubject(claims.sub ?? "user-1")
-    .setIssuedAt(now)
+    .setIssuedAt(now + (claims.iatOffset ?? 0))
     .setExpirationTime(claims.exp ?? now + 60)
     .sign(privateKey);
 }
@@ -134,6 +139,21 @@ test("instance owned by someone else: 403, no command runs", async () => {
 test("token with another scope or an admin role: 403", async () => {
   expect((await call(await sign({ scope: "instances:control" }))).status).toBe(403);
   expect((await call(await sign({ role: "admin" }))).status).toBe(403);
+  expect(obsCalls).toEqual([]);
+});
+
+test("token without an instance: 403", async () => {
+  expect((await call(await sign({ iid: "" }))).status).toBe(403);
+  expect(lookups).toBe(0);
+});
+
+test("token for another node: 401", async () => {
+  expect((await call(await sign({ aud: "node-b" }))).status).toBe(401);
+});
+
+test("token older than a minute with a later exp: 401", async () => {
+  const now = Math.floor(Date.now() / 1000);
+  expect((await call(await sign({ iatOffset: -90, exp: now + 60 }))).status).toBe(401);
   expect(obsCalls).toEqual([]);
 });
 
