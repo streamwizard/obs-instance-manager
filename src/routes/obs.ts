@@ -13,6 +13,8 @@ import type { AppVariables } from "@/types";
 const obs = new Hono<{ Variables: AppVariables }>();
 
 const wsTicketLimiter = new KeyedRateLimiter(30, 60_000);
+/** Test helper. */
+export const resetWsTicketLimiter = () => wsTicketLimiter.reset();
 
 // Scoped obs-websocket for the app (SWIRL-431), opened with an "obsctl" ticket
 // from POST /instances/:id/ws-ticket below. OIM logs in to OBS itself and only

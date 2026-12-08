@@ -46,4 +46,9 @@ export class KeyedRateLimiter {
     this.hits.set(key, timestamps);
     return true;
   }
+
+  /** Test helper. */
+  reset(): void {
+    this.hits.clear();
+  }
 }

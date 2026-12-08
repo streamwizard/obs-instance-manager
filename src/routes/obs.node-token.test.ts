@@ -72,7 +72,7 @@ mock.module("@/services/cache/instance-secrets-cache", () => ({
   getInstanceSecrets: async () => ({ obs_ws_password: "pw", vnc_password: "vnc" }),
 }));
 
-const { default: obs } = await import("./obs");
+const { default: obs, resetWsTicketLimiter } = await import("./obs");
 const { resetNodeTokenState } = await import("@/services/auth/node-token");
 const { consumeTicket } = await import("@/services/auth/ws-tickets");
 
@@ -115,6 +115,7 @@ beforeEach(() => {
   lookups = 0;
   obsCalls = [];
   resetNodeTokenState();
+  resetWsTicketLimiter();
 });
 
 test("token for the user's own running instance gets a single-use obsctl ticket", async () => {
@@ -184,6 +185,7 @@ test("command key may not mint a ticket: 403", async () => {
 test("ticket minting is rate limited per user: 429", async () => {
   const token = await sign();
   const statuses: number[] = [];
-  for (let i = 0; i < 40; i++) statuses.push((await call(token)).status);
-  expect(statuses).toContain(429);
+  for (let i = 0; i < 31; i++) statuses.push((await call(token)).status);
+  expect(statuses.slice(0, 30).every((s) => s === 200)).toBe(true);
+  expect(statuses[30]).toBe(429);
 });
