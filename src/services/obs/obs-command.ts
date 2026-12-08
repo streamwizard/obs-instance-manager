@@ -21,6 +21,9 @@ const ALLOWED_REQUESTS = new Set([
 // lists and switches scenes; a leaked ticket must not stop the stream or toggle
 // sources.
 export const TOKEN_ALLOWED_REQUESTS: ReadonlySet<string> = new Set(["GetSceneList", "SetCurrentProgramScene"]);
+// obs-websocket EventSubscription mask for that socket: Scenes (1 << 2) only.
+// Grows together with TOKEN_ALLOWED_REQUESTS (Inputs events carry source settings).
+export const ALLOWED_EVENT_SUBSCRIPTIONS = 4;
 
 const CONNECT_TIMEOUT_MS = 5_000;
 

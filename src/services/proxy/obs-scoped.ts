@@ -1,10 +1,16 @@
 import { createHash } from "node:crypto";
-import { TOKEN_ALLOWED_REQUESTS } from "@/services/obs/obs-command";
+import { ALLOWED_EVENT_SUBSCRIPTIONS, TOKEN_ALLOWED_REQUESTS } from "@/services/obs/obs-command";
 
 // Frame rules for the scoped obs-websocket proxy (SWIRL-431, /obs/instances/:id/ws).
 // The phone app speaks obs-websocket v5 JSON straight to OBS through OIM, but
 // OIM logs in for it (the client never sees the OBS password) and only lets
 // the requests in TOKEN_ALLOWED_REQUESTS through. Pure functions, no sockets.
+
+// Caps that keep one client from making OIM parse or buffer much: a scene
+// list/switch frame is a few hundred bytes, and a client sends at most an
+// Identify and a request or two before upstream opens.
+export const MAX_CLIENT_FRAME_BYTES = 64 * 1024;
+export const MAX_QUEUED_FRAMES = 16;
 
 export interface ObsAuthChallenge {
   challenge: string;
@@ -42,11 +48,18 @@ export function scopeHello(frame: unknown): { frame: string; auth: ObsAuthChalle
 }
 
 /**
- * One client frame. Identify (op 1) gets OIM's auth string, Request (op 6)
- * passes only when allowlisted; anything else closes the client socket.
+ * One client frame. `hello` is what scopeHello returned for this connection,
+ * null while no Hello has arrived. Identify (op 1) gets OIM's auth string and
+ * the allowed event mask, Request (op 6) passes only when allowlisted; both are
+ * re-serialised so OBS sees exactly what was checked. Anything else, or an
+ * Identify/Request before the Hello, closes the client socket.
  */
-export function scopeClientFrame(frame: unknown, password: string, auth: ObsAuthChallenge | null): ClientFrameResult {
-  if (typeof frame !== "string") return { close: 4400 };
+export function scopeClientFrame(
+  frame: unknown,
+  password: string,
+  hello: { auth: ObsAuthChallenge | null } | null,
+): ClientFrameResult {
+  if (typeof frame !== "string" || Buffer.byteLength(frame) > MAX_CLIENT_FRAME_BYTES) return { close: 4400 };
   let msg: { op?: unknown; d?: Record<string, unknown> };
   try {
     msg = JSON.parse(frame);
@@ -55,15 +68,18 @@ export function scopeClientFrame(frame: unknown, password: string, auth: ObsAuth
   }
   if (typeof msg !== "object" || msg === null) return { close: 4400 };
   const d = typeof msg.d === "object" && msg.d !== null ? msg.d : {};
+  if ((msg.op === 1 || msg.op === 6) && !hello) return { close: 4403 };
 
   if (msg.op === 1) {
-    if (!auth) return { forward: frame };
-    return { forward: JSON.stringify({ ...msg, d: { ...d, authentication: obsAuthString(password, auth) } }) };
+    const subs = typeof d.eventSubscriptions === "number" ? d.eventSubscriptions : ALLOWED_EVENT_SUBSCRIPTIONS;
+    const identify: Record<string, unknown> = { ...d, eventSubscriptions: subs & ALLOWED_EVENT_SUBSCRIPTIONS };
+    if (hello!.auth) identify.authentication = obsAuthString(password, hello!.auth);
+    return { forward: JSON.stringify({ ...msg, d: identify }) };
   }
   if (msg.op === 6) {
     const requestType = d.requestType;
     if (typeof requestType === "string" && TOKEN_ALLOWED_REQUESTS.has(requestType)) {
-      return { forward: frame, request: requestType };
+      return { forward: JSON.stringify(msg), request: requestType };
     }
     return {
       reply: JSON.stringify({

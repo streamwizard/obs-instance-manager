@@ -1,7 +1,7 @@
 import { instanceTarget } from "@/clients/docker";
 import { consumeTicket, type Ticket, type TicketScope } from "@/services/auth/ws-tickets";
 import { getInstanceSecrets } from "@/services/cache/instance-secrets-cache";
-import { scopeClientFrame, scopeHello, type ObsAuthChallenge } from "@/services/proxy/obs-scoped";
+import { MAX_QUEUED_FRAMES, scopeClientFrame, scopeHello, type ObsAuthChallenge } from "@/services/proxy/obs-scoped";
 import { MessageRateLimiter } from "@/utils/rate-limit";
 import { upgradeWebSocket } from "hono/bun";
 import { debug, log } from "@/utils/logger";
@@ -48,8 +48,7 @@ export function proxyRoute(
     const limiter = new MessageRateLimiter(messagesPerWindow, windowMs);
     // Fetched up front: onOpen is synchronous. Never logged.
     const password = scoped && instance ? await getInstanceSecrets(id).then((s) => s.obs_ws_password, () => null) : null;
-    let helloAuth: ObsAuthChallenge | null = null;
-    let helloSeen = false;
+    let hello: { auth: ObsAuthChallenge | null } | null = null;
 
     let upstream: WebSocket | null = null;
     let queued: (string | ArrayBufferLike)[] = [];
@@ -98,12 +97,11 @@ export function proxyRoute(
         };
         upstream.onmessage = (event) => {
           // Scoped: only the Hello is parsed; every later frame passes untouched.
-          if (scoped && !helloSeen) {
-            const hello = scopeHello(event.data);
-            if (hello) {
-              helloSeen = true;
-              helloAuth = hello.auth;
-              ws.send(hello.frame);
+          if (scoped && !hello) {
+            const scopedHello = scopeHello(event.data);
+            if (scopedHello) {
+              hello = scopedHello;
+              ws.send(scopedHello.frame);
               return;
             }
           }
@@ -135,7 +133,7 @@ export function proxyRoute(
 
         let data = event.data as string | ArrayBufferLike;
         if (scoped) {
-          const result = scopeClientFrame(data, password as string, helloAuth);
+          const result = scopeClientFrame(data, password as string, hello);
           if ("close" in result) {
             ws.close(result.close, result.close === 4400 ? "Invalid frame" : "Not allowed");
             return;
@@ -148,6 +146,10 @@ export function proxyRoute(
             log("info", "obs scoped request", { instanceId: id, actor: ticket?.userId, request: result.request });
           }
           data = result.forward;
+          if (!(upstream && upstream.readyState === WebSocket.OPEN) && queued.length >= MAX_QUEUED_FRAMES) {
+            ws.close(4400, "Too many frames");
+            return;
+          }
         }
         if (upstream && upstream.readyState === WebSocket.OPEN) {
           upstream.send(data);
