@@ -1,7 +1,7 @@
 import { Hono } from "hono";
 import { commandAuthMiddleware } from "@/middleware/command-auth";
 import { getInstanceByIdAdmin } from "@/clients/streamwizard-api/instances";
-import { executeObsCommands, validateObsCommands, ObsCommandError } from "@/services/obs/obs-command";
+import { executeObsCommands, validateObsCommands, ObsCommandError, TOKEN_ALLOWED_REQUESTS } from "@/services/obs/obs-command";
 import { log } from "@/utils/logger";
 import type { AppVariables } from "@/types";
 
@@ -17,8 +17,10 @@ obs.use("*", commandAuthMiddleware);
 // leaves the node.
 //
 // Body: { commands: [{ request: "SetCurrentProgramScene", params: { sceneUuid } }, ...] }
-// 200:  { results: [{ ok, response | error }, ...] }  (per-command outcome)
-// 400 invalid/whitelisted-out request, 401 bad credential, 403 token not for
+// 200:  { results: [{ ok, response | error, code? }, ...] }  (per-command outcome;
+//       code = obs-websocket request status when OBS refused, e.g. 600 not found)
+// 400 invalid/whitelisted-out request (token callers: GetSceneList and
+// SetCurrentProgramScene only), 401 bad credential, 403 token not for
 // this instance/owner (or wrong scope), 404 unknown instance,
 // 409 instance not running, 502 obs-websocket unreachable.
 obs.post("/instances/:id/command", async (c) => {
@@ -39,7 +41,7 @@ obs.post("/instances/:id/command", async (c) => {
   }
 
   try {
-    const commands = validateObsCommands(body.commands);
+    const commands = validateObsCommands(body.commands, token ? TOKEN_ALLOWED_REQUESTS : undefined);
     const instance = await getInstanceByIdAdmin(instanceId);
     if (!instance) {
       return c.json({ error: "Instance not found" }, 404);

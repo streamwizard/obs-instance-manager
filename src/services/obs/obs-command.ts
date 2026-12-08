@@ -17,6 +17,10 @@ const ALLOWED_REQUESTS = new Set([
   "StopStream",
 ]);
 
+// rest-api's obs:command node token (SWIRL-419) only lists and switches scenes
+// for the app; a leaked token must not stop the stream or toggle sources.
+export const TOKEN_ALLOWED_REQUESTS: ReadonlySet<string> = new Set(["GetSceneList", "SetCurrentProgramScene"]);
+
 const CONNECT_TIMEOUT_MS = 5_000;
 
 export interface ObsCommand {
@@ -60,12 +64,12 @@ function serialize<T>(instanceId: string, task: () => Promise<T>): Promise<T> {
   return run;
 }
 
-export function validateObsCommands(commands: unknown): ObsCommand[] {
+export function validateObsCommands(commands: unknown, allowed: ReadonlySet<string> = ALLOWED_REQUESTS): ObsCommand[] {
   if (!Array.isArray(commands) || commands.length === 0 || commands.length > 10) {
     throw new ObsCommandError("commands must be a non-empty array (max 10)", 400);
   }
   return commands.map((cmd) => {
-    if (typeof cmd?.request !== "string" || !ALLOWED_REQUESTS.has(cmd.request)) {
+    if (typeof cmd?.request !== "string" || !allowed.has(cmd.request)) {
       throw new ObsCommandError(`request not allowed: ${String(cmd?.request)}`, 400);
     }
     if (cmd.params !== undefined && (typeof cmd.params !== "object" || cmd.params === null || Array.isArray(cmd.params))) {
