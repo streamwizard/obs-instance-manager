@@ -5,12 +5,18 @@ import { test, expect, mock, beforeEach } from "bun:test";
 let connects = 0;
 let secretsError: Error | null = null;
 let obsWsPassword: string | null = "secret";
+let callError: Error | null = null;
 
 mock.module("obs-websocket-js", () => ({
   default: class {
     async connect() {
       connects++;
     }
+    async call() {
+      if (callError) throw callError;
+      return {};
+    }
+    async disconnect() {}
   },
 }));
 mock.module("@/clients/docker", () => ({
@@ -33,6 +39,7 @@ beforeEach(() => {
   connects = 0;
   secretsError = null;
   obsWsPassword = "secret";
+  callError = null;
 });
 
 test("secrets call fails: 502 ObsCommandError, no connection", async () => {
@@ -54,4 +61,30 @@ test("no OBS WebSocket password: 502 ObsCommandError, no connection", async () =
   expect(err.message).toContain("missing OBS WebSocket password");
   expect(err.status).toBe(502);
   expect(connects).toBe(0);
+});
+
+// Shaped like obs-websocket-js's OBSWebSocketError (code = request status).
+class FakeObsWsError extends Error {
+  constructor(
+    public code: number,
+    message: string,
+  ) {
+    super(message);
+  }
+}
+
+test("OBS refuses a request: result carries the obs-websocket status code", async () => {
+  callError = new FakeObsWsError(600, "No source was found by the name of `Gone`.");
+
+  const results = await executeObsCommands(instance, [{ request: "SetCurrentProgramScene", params: { sceneName: "Gone" } }]);
+
+  expect(results).toEqual([{ ok: false, error: "No source was found by the name of `Gone`.", code: 600 }]);
+});
+
+test("a failure without a numeric code has no code field", async () => {
+  callError = Object.assign(new Error("socket hang up"), { code: "ECONNRESET" });
+
+  const results = await executeObsCommands(instance, commands);
+
+  expect(results).toEqual([{ ok: false, error: "socket hang up" }]);
 });
