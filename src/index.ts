@@ -16,9 +16,22 @@ const port = Number(process.env.PORT) || 3000;
 
 await checkS3();
 
-await reconcileContainers(NODE_ID).catch((err) =>
-  log("error", "boot-time container reconciliation failed", { error: (err as Error).message }),
-);
+// After a host reboot the rest-api is often not up yet when this runs. One
+// failed attempt used to leave rows "running" for exited containers until the
+// next manager restart, so keep retrying in the background until it succeeds.
+const RECONCILE_RETRY_MS = 30_000;
+async function bootReconcile(): Promise<void> {
+  try {
+    await reconcileContainers(NODE_ID);
+  } catch (err) {
+    log("error", "boot-time container reconciliation failed, retrying", {
+      error: (err as Error).message,
+      retryInMs: RECONCILE_RETRY_MS,
+    });
+    setTimeout(bootReconcile, RECONCILE_RETRY_MS);
+  }
+}
+await bootReconcile();
 
 startEventListener();
 startSceneListenerSync();
