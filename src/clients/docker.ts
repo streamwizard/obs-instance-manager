@@ -179,7 +179,14 @@ export async function startContainer(containerId: string): Promise<void> {
 
 export async function stopContainer(containerId: string): Promise<void> {
   const container = docker.getContainer(containerId);
-  await container.stop({ t: 10 });
+  try {
+    await container.stop({ t: 10 });
+  } catch (err: any) {
+    // 304 = already stopped (e.g. exited after a host reboot), 404 = already
+    // gone: the goal state is reached, so the caller can finish its cleanup.
+    if (err?.statusCode === 304 || err?.statusCode === 404) return;
+    throw err;
+  }
 }
 
 export async function removeContainer(containerId: string): Promise<void> {
