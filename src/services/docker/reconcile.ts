@@ -97,42 +97,48 @@ export async function reconcileContainers(nodeId: string): Promise<void> {
     }
     if (status === "unknown") continue;
 
-    if (status === "not_found" && instance.status === "running") {
-      log("warn", "instance container missing but DB expects it running, attempting restart", {
-        instanceId: instance.id,
-      });
-      try {
-        await restartInstance(instance);
-        log("info", "instance auto-resumed after reconcile", { instanceId: instance.id });
-        instanceResults.push({ instance_id: instance.id, action: "restarted" });
-        trackInstanceEvent(nodeId, instance.id, instance.user_id, "auto_restarted", { reason: "reconcile" });
-      } catch (e) {
-        log("error", "instance auto-resume failed, marked error", {
+    try {
+      if (status === "not_found" && instance.status === "running") {
+        log("warn", "instance container missing but DB expects it running, attempting restart", {
           instanceId: instance.id,
-          error: (e as Error).message,
         });
-        instanceResults.push({ instance_id: instance.id, action: "restart_failed" });
-        trackInstanceEvent(nodeId, instance.id, instance.user_id, "restart_failed", { reason: "reconcile" });
+        try {
+          await restartInstance(instance);
+          log("info", "instance auto-resumed after reconcile", { instanceId: instance.id });
+          instanceResults.push({ instance_id: instance.id, action: "restarted" });
+          trackInstanceEvent(nodeId, instance.id, instance.user_id, "auto_restarted", { reason: "reconcile" });
+        } catch (e) {
+          log("error", "instance auto-resume failed, marked error", {
+            instanceId: instance.id,
+            error: (e as Error).message,
+          });
+          instanceResults.push({ instance_id: instance.id, action: "restart_failed" });
+          trackInstanceEvent(nodeId, instance.id, instance.user_id, "restart_failed", { reason: "reconcile" });
+        }
+        await new Promise((resolve) => setTimeout(resolve, RESTART_STAGGER_MS));
+      } else if (status === "not_found" && instance.status !== "error") {
+        await updateInstance(instance.id, { status: "error" });
+        broadcastLifecycle(instance.id, "error");
+        log("warn", "instance container missing, marked error", { instanceId: instance.id });
+        instanceResults.push({ instance_id: instance.id, action: "marked_error" });
+        trackInstanceEvent(nodeId, instance.id, instance.user_id, "crash", { reason: "reconcile" });
+      } else if (status === "running" && instance.status !== "running") {
+        await updateInstance(instance.id, { status: "running" });
+        broadcastLifecycle(instance.id, "started");
+        log("info", "instance container running, resynced status", { instanceId: instance.id });
+        instanceResults.push({ instance_id: instance.id, action: "marked_running" });
+      } else if (status === "stopped" && instance.status === "running") {
+        await updateInstance(instance.id, { status: "stopped" });
+        broadcastLifecycle(instance.id, "stopped");
+        log("info", "instance container stopped, resynced status", { instanceId: instance.id });
+        instanceResults.push({ instance_id: instance.id, action: "marked_stopped" });
+      } else {
+        instanceResults.push({ instance_id: instance.id, action: "no_change" });
       }
-      await new Promise((resolve) => setTimeout(resolve, RESTART_STAGGER_MS));
-    } else if (status === "not_found" && instance.status !== "error") {
-      await updateInstance(instance.id, { status: "error" });
-      broadcastLifecycle(instance.id, "error");
-      log("warn", "instance container missing, marked error", { instanceId: instance.id });
-      instanceResults.push({ instance_id: instance.id, action: "marked_error" });
-      trackInstanceEvent(nodeId, instance.id, instance.user_id, "crash", { reason: "reconcile" });
-    } else if (status === "running" && instance.status !== "running") {
-      await updateInstance(instance.id, { status: "running" });
-      broadcastLifecycle(instance.id, "started");
-      log("info", "instance container running, resynced status", { instanceId: instance.id });
-      instanceResults.push({ instance_id: instance.id, action: "marked_running" });
-    } else if (status === "stopped" && instance.status === "running") {
-      await updateInstance(instance.id, { status: "stopped" });
-      broadcastLifecycle(instance.id, "stopped");
-      log("info", "instance container stopped, resynced status", { instanceId: instance.id });
-      instanceResults.push({ instance_id: instance.id, action: "marked_stopped" });
-    } else {
-      instanceResults.push({ instance_id: instance.id, action: "no_change" });
+    } catch (e) {
+      // One bad row (e.g. deleted meanwhile) must not fail the whole pass:
+      // the boot retry in index.ts would then redo every instance.
+      log("error", "reconcile failed for instance", { instanceId: instance.id, error: (e as Error).message });
     }
   }
 
