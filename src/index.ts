@@ -18,20 +18,24 @@ await checkS3();
 
 // After a host reboot the rest-api is often not up yet when this runs. One
 // failed attempt used to leave rows "running" for exited containers until the
-// next manager restart, so keep retrying in the background until it succeeds.
-const RECONCILE_RETRY_MS = 30_000;
-async function bootReconcile(): Promise<void> {
+// next manager restart, so retry. Retries stay before Bun.serve and the event
+// listener: reconcile acts on one snapshot without instance locks, so it must
+// not overlap a user's start/stop.
+const RECONCILE_ATTEMPTS = 10;
+const RECONCILE_RETRY_MS = 15_000;
+for (let attempt = 1; attempt <= RECONCILE_ATTEMPTS; attempt++) {
   try {
     await reconcileContainers(NODE_ID);
+    break;
   } catch (err) {
-    log("error", "boot-time container reconciliation failed, retrying", {
+    const last = attempt === RECONCILE_ATTEMPTS;
+    log("error", `boot-time container reconciliation failed${last ? ", giving up" : ", retrying"}`, {
       error: (err as Error).message,
-      retryInMs: RECONCILE_RETRY_MS,
+      attempt,
     });
-    setTimeout(bootReconcile, RECONCILE_RETRY_MS);
+    if (!last) await Bun.sleep(RECONCILE_RETRY_MS);
   }
 }
-await bootReconcile();
 
 startEventListener();
 startSceneListenerSync();
