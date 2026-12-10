@@ -43,26 +43,27 @@ test("Identify gets OIM's auth string, client's own is overwritten", () => {
   const expected = createHash("sha256").update(secret + auth.challenge).digest().toString("base64");
   expect(expected).toBe("1Ct943GAT+6YQUUX47Ia/ncufilbe6+oD6lY+5kaCu4="); // the obs-websocket protocol doc's example
 
-  const identify = { op: 1, d: { rpcVersion: 1, authentication: "client-guess", eventSubscriptions: 4 } };
+  const identify = { op: 1, d: { rpcVersion: 1, authentication: "client-guess", eventSubscriptions: 132 } };
   const out = forwarded(JSON.stringify(identify));
-  expect(JSON.parse(out.forward)).toEqual({ op: 1, d: { rpcVersion: 1, authentication: expected, eventSubscriptions: 4 } });
+  expect(JSON.parse(out.forward)).toEqual({ op: 1, d: { rpcVersion: 1, authentication: expected, eventSubscriptions: 132 } });
 });
 
 test("Identify without a challenge gets no auth string", () => {
   const out = forwarded(JSON.stringify({ op: 1, d: { rpcVersion: 1 } }), { auth: null });
-  expect(JSON.parse(out.forward)).toEqual({ op: 1, d: { rpcVersion: 1, eventSubscriptions: 4 } });
+  expect(JSON.parse(out.forward)).toEqual({ op: 1, d: { rpcVersion: 1, eventSubscriptions: 132 } });
 });
 
-test("Identify event subscriptions are cut to Scenes", () => {
+test("Identify event subscriptions are cut to Scenes and SceneItems", () => {
   const subs = (value: unknown) => {
     const d: Record<string, unknown> = { rpcVersion: 1 };
     if (value !== undefined) d.eventSubscriptions = value;
     return JSON.parse(forwarded(JSON.stringify({ op: 1, d })).forward).d.eventSubscriptions;
   };
-  expect(subs(undefined)).toBe(4);
-  expect(subs(1023)).toBe(4);
+  expect(subs(undefined)).toBe(132);
+  expect(subs(1023)).toBe(132);
   expect(subs(4)).toBe(4);
-  expect(subs("1023")).toBe(4);
+  expect(subs(8)).toBe(0); // Inputs: carries source settings
+  expect(subs("1023")).toBe(132);
 });
 
 test("Identify or Request before the Hello closes with 4403", () => {
@@ -77,6 +78,13 @@ test("allowed request is forwarded as the validated JSON", () => {
   expect(forwarded(JSON.stringify(msg))).toEqual({ forward: JSON.stringify(msg), request: "SetCurrentProgramScene" });
   const list = { op: 6, d: { requestType: "GetSceneList", requestId: "r2" } };
   expect(forwarded(JSON.stringify(list))).toEqual({ forward: JSON.stringify(list), request: "GetSceneList" });
+  const items = { op: 6, d: { requestType: "GetSceneItemList", requestId: "r3", requestData: { sceneUuid: "s" } } };
+  expect(forwarded(JSON.stringify(items))).toEqual({ forward: JSON.stringify(items), request: "GetSceneItemList" });
+  const toggle = {
+    op: 6,
+    d: { requestType: "SetSceneItemEnabled", requestId: "r4", requestData: { sceneUuid: "s", sceneItemId: 3, sceneItemEnabled: false } },
+  };
+  expect(forwarded(JSON.stringify(toggle))).toEqual({ forward: JSON.stringify(toggle), request: "SetSceneItemEnabled" });
 });
 
 test("duplicate keys: OBS gets each key once, the values that were checked", () => {
