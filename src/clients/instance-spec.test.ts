@@ -125,10 +125,12 @@ test("a typo in a mode fails loudly instead of silently falling back", () => {
   expect(() => runtimeFromEnv({ OBS_GPU_MODE: "wsl" })).toThrow(/OBS_GPU_MODE/);
 });
 
-test("plugin token: token and rest-api base go in as env, after everything else", () => {
+test("plugin token: only the rest-api base goes in as env, last; the token never does", () => {
   const rt = runtimeFromEnv({ REST_API_URL: "https://api.example", SELKIES_X: "1" });
   const env = buildContainerSpec({ ...input, pluginToken: "swlp_abc" }, rt).Env ?? [];
-  expect(env.slice(-2)).toEqual(["SWL_PLUGIN_TOKEN=swlp_abc", "SWL_API_URL=https://api.example"]);
+  expect(env.at(-1)).toBe("SWL_API_URL=https://api.example");
+  expect(env.some((e) => e.startsWith("SWL_PLUGIN_TOKEN"))).toBe(false);
+  expect(env.some((e) => e.includes("swlp_abc"))).toBe(false);
 });
 
 test("no plugin token: neither plugin variable is set", () => {

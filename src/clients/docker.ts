@@ -4,6 +4,7 @@ import { buildContainerSpec, runtimeFromEnv } from "./instance-spec";
 import { parseCpuset, pickLeastUsedCores } from "@/utils/cpuset";
 import { isInstanceContainer } from "@/utils/container-name";
 import { ensureInstanceNetwork, peersFromEnv, removeInstanceNetwork } from "./instance-network";
+import { singleFileTar } from "@/utils/single-file-tar";
 
 // Thin Docker API layer: container create/start/stop/remove/inspect and the
 // instance network addressing helpers. Orchestration on top of it (boot reconcile, the
@@ -163,6 +164,17 @@ export async function createContainer(
     await removeInstanceNetwork(docker, networkName, networkPeers);
     throw err;
   });
+
+  // A file, not env, so docker inspect never shows the token (SWIRL-442).
+  // entrypoint.sh moves it to tmpfs; the plugin can't work without it, so fail the start.
+  if (opts.pluginToken) {
+    const tar = singleFileTar("swl-plugin-token", Buffer.from(opts.pluginToken, "utf8"));
+    await container.putArchive(tar, { path: "/run" }).catch(async (err) => {
+      await container.remove({ force: true }).catch(() => {});
+      await removeInstanceNetwork(docker, networkName, networkPeers);
+      throw err;
+    });
+  }
 
   return container.id;
 }
