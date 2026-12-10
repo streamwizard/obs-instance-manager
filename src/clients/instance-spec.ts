@@ -79,7 +79,8 @@ export interface ContainerSpecInput {
   // header, so it never reaches the browser.
   viewerPassword: string;
   // Fresh per container (SWIRL-221); null when rest-api could not issue one.
-  // entrypoint.sh moves it into a file and unsets the variable.
+  // Not in Env (docker inspect would show it): createContainer copies it in
+  // as /run/swl-plugin-token and entrypoint.sh moves it to tmpfs (SWIRL-442).
   pluginToken: string | null;
   memory_mb: number;
   cpu_quota: number;
@@ -151,7 +152,7 @@ export function buildContainerSpec(input: ContainerSpecInput, rt: InstanceRuntim
     ...selkiesEnv(resolution, rt.selkiesOverrides),
     // After the overrides, so a node's own SELKIES_* env can't replace it.
     `SELKIES_BASIC_AUTH_PASSWORD=${viewerPassword}`,
-    ...(input.pluginToken ? [`SWL_PLUGIN_TOKEN=${input.pluginToken}`, `SWL_API_URL=${rt.apiUrl}`] : []),
+    ...(input.pluginToken ? [`SWL_API_URL=${rt.apiUrl}`] : []),
   ];
 
   const exposedPorts = [SELKIES_PORT_INTERNAL, OBS_WS_PORT_INTERNAL];
