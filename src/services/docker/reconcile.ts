@@ -9,6 +9,7 @@ import { RESTART_STAGGER_MS } from "@/utils/constants";
 import { adoptOrRemoveContainer } from "@/services/docker/adopt";
 import { instanceIdFromContainerName, isInstanceContainer } from "@/utils/container-name";
 import { debug, log } from "@/utils/logger";
+import { peersFromEnv, reconcileInstanceNetworks } from "@/clients/instance-network";
 
 // Boot-time reconciliation: cross-checks running OBS containers against
 // the DB so a restarted API process doesn't operate on stale state (e.g.
@@ -18,13 +19,6 @@ import { debug, log } from "@/utils/logger";
 // so a node reboot or manager crash doesn't strand every paying customer's
 // session until an operator notices.
 export async function reconcileContainers(nodeId: string): Promise<void> {
-  // Live read (and boot-time cache warm-up): the process just started, so its
-  // memory is empty by definition — reconcile must see the database's truth.
-  const nodeInstances = await refreshNodeInstances();
-  const knownContainerIds = new Set(
-    nodeInstances.map((i) => i.container_id).filter((id): id is string => !!id)
-  );
-
   // The name filter is a substring match (it also hits this manager's own
   // obs-instance-manager container), so keep only real instance names.
   const dockerContainers = (
@@ -34,7 +28,24 @@ export async function reconcileContainers(nodeId: string): Promise<void> {
     })
   ).filter(isInstanceContainer);
 
+  // Docker only, before the DB read: a rest-api outage at boot must not leave
+  // running instances unreachable from a recreated manager container.
+  const liveIds = new Set(
+    dockerContainers.flatMap((c) => (c.Names ?? []).map(instanceIdFromContainerName)).filter((id): id is string => !!id)
+  );
+  await reconcileInstanceNetworks(docker, liveIds, peersFromEnv()).catch((err) =>
+    log("warn", "instance network reconcile failed", { error: (err as Error).message })
+  );
+
+  // Live read (and boot-time cache warm-up): the process just started, so its
+  // memory is empty by definition — reconcile must see the database's truth.
+  const nodeInstances = await refreshNodeInstances();
+  const knownContainerIds = new Set(
+    nodeInstances.map((i) => i.container_id).filter((id): id is string => !!id)
+  );
+
   const orphanedContainers: string[] = [];
+  const adopted = new Set<string>();
   const instanceResults: ReconcileInstanceResult[] = [];
 
   for (const container of dockerContainers) {
@@ -44,7 +55,10 @@ export async function reconcileContainers(nodeId: string): Promise<void> {
       const unlinked = nodeInstances.find((i) => i.id === id && !i.container_id);
       if (unlinked && container.State === "running") {
         const action = await adoptOrRemoveContainer(unlinked, container.Id, "reconcile");
-        if (action === "adopted") instanceResults.push({ instance_id: unlinked.id, action: "marked_running" });
+        if (action === "adopted") {
+          adopted.add(unlinked.id);
+          instanceResults.push({ instance_id: unlinked.id, action: "marked_running" });
+        }
         // The row itself is untouched when the container is removed (it stays stopped).
         if (action === "removed") instanceResults.push({ instance_id: unlinked.id, action: "no_change" });
         if (action !== "skipped") continue;
@@ -58,9 +72,29 @@ export async function reconcileContainers(nodeId: string): Promise<void> {
   }
 
   for (const instance of nodeInstances) {
-    if (!instance.container_id) continue;
+    if (!instance.container_id) {
+      // A create or start the manager died in (it runs before the server, so
+      // none is in flight): no container came of it, so it can't stay "creating".
+      if (instance.status === "creating" && !adopted.has(instance.id)) {
+        await updateInstance(instance.id, { status: "error" });
+        broadcastLifecycle(instance.id, "error");
+        log("warn", "instance stuck creating without a container, marked error", { instanceId: instance.id });
+        instanceResults.push({ instance_id: instance.id, action: "marked_error" });
+      }
+      continue;
+    }
 
     const status = await getContainerStatus(instance.container_id);
+    // Same as above, with a stale container_id: a start the manager died in
+    // whose container isn't running (exited, or Docker can't say) ends in error.
+    // not_found is handled with every other status below.
+    if (instance.status === "creating" && (status === "stopped" || status === "unknown")) {
+      await updateInstance(instance.id, { status: "error" });
+      broadcastLifecycle(instance.id, "error");
+      log("warn", "instance stuck creating with a container that isn't running, marked error", { instanceId: instance.id });
+      instanceResults.push({ instance_id: instance.id, action: "marked_error" });
+      continue;
+    }
     if (status === "unknown") continue;
 
     try {

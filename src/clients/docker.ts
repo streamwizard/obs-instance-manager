@@ -3,9 +3,10 @@ import { debug, log } from "@/utils/logger";
 import { buildContainerSpec, runtimeFromEnv } from "./instance-spec";
 import { parseCpuset, pickLeastUsedCores } from "@/utils/cpuset";
 import { isInstanceContainer } from "@/utils/container-name";
+import { ensureInstanceNetwork, peersFromEnv, removeInstanceNetwork } from "./instance-network";
 
 // Thin Docker API layer: container create/start/stop/remove/inspect and the
-// obs-net addressing helpers. Orchestration on top of it (boot reconcile, the
+// instance network addressing helpers. Orchestration on top of it (boot reconcile, the
 // live event stream, gpu-xserver recovery) lives in services/docker/.
 const docker = new Docker({ socketPath: "/var/run/docker.sock" });
 
@@ -34,10 +35,13 @@ export function isApiStopping(containerId: string): boolean {
 // All default to production; see instance-spec.ts for the dev-box values.
 export const instanceRuntime = runtimeFromEnv();
 
-// Shared user-defined network joined by both the api container and every
-// instance container, so the api can reach instances by container name over
-// Docker's embedded DNS instead of publishing per-instance ports to the host.
+// Base name for the per-instance networks (`<base>-<instanceId>`, see
+// instance-network.ts). The api container joins each one, so it reaches
+// instances by container name over Docker's embedded DNS instead of publishing
+// per-instance ports to the host. The api itself stays on `<base>` too, for
+// older instances still created on that shared network.
 const NETWORK_NAME = process.env.OBS_NETWORK || "obs-net";
+const networkPeers = peersFromEnv();
 
 export {
   OBS_WS_PORT_INTERNAL,
@@ -136,6 +140,7 @@ export async function createContainer(
   await ensureImagePulled(instanceRuntime.image);
 
   const cpusetCpus = await allocateCpuset(opts.cpu_quota);
+  const networkName = await ensureInstanceNetwork(docker, NETWORK_NAME, opts.instanceId, networkPeers);
 
   const container = await docker.createContainer(
     buildContainerSpec(
@@ -149,18 +154,21 @@ export async function createContainer(
         memory_mb: opts.memory_mb,
         cpu_quota: opts.cpu_quota,
         shmBytes: parseShmSize(opts.shm_size),
-        networkName: NETWORK_NAME,
+        networkName,
         cpusetCpus,
       },
       instanceRuntime,
     ),
-  );
+  ).catch(async (err) => {
+    await removeInstanceNetwork(docker, networkName, networkPeers);
+    throw err;
+  });
 
   return container.id;
 }
 
 // Address used by the api container to reach an instance's internal ports
-// over the shared `obs-net` network (instances are never published to the host).
+// over that instance's own network (instances are never published to the host).
 export function instanceTarget(containerName: string, port: number): string {
   return `${containerName}:${port}`;
 }
@@ -193,7 +201,13 @@ export async function stopContainer(containerId: string): Promise<void> {
 
 export async function removeContainer(containerId: string): Promise<void> {
   const container = docker.getContainer(containerId);
+  const networks = await container
+    .inspect()
+    .then((info) => Object.keys(info.NetworkSettings?.Networks ?? {}))
+    .catch(() => [] as string[]);
   await container.remove({ force: true });
+  // removeInstanceNetwork skips networks without our label (e.g. plain obs-net).
+  for (const name of networks) await removeInstanceNetwork(docker, name, networkPeers);
 }
 
 // Exact-name lookup. Docker's `name` filter is a substring match and

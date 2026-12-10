@@ -11,7 +11,7 @@ const input: ContainerSpecInput = {
   memory_mb: 4096,
   cpu_quota: 2,
   shmBytes: 2 * 1024 ** 3,
-  networkName: "obs-net",
+  networkName: "obs-net-inst-1",
   cpusetCpus: "0,1",
 };
 
@@ -48,6 +48,7 @@ test("no env set: exactly the production container createContainer always built"
       Runtime: "nvidia",
       ShmSize: 2 * 1024 ** 3,
       CapAdd: ["SYS_ADMIN", "NET_ADMIN", "SYS_PTRACE"],
+      CapDrop: ["NET_RAW"],
       SecurityOpt: ["apparmor=unconfined", "seccomp=unconfined"],
       Memory: memory,
       MemoryReservation: memory,
@@ -63,7 +64,7 @@ test("no env set: exactly the production container createContainer always built"
       DeviceRequests: [{ Driver: "nvidia", Count: -1, Capabilities: [["gpu", "utility", "video", "display"]] }],
     },
     ExposedPorts: { "8080/tcp": {}, "4455/tcp": {} },
-    NetworkingConfig: { EndpointsConfig: { "obs-net": {} } },
+    NetworkingConfig: { EndpointsConfig: { "obs-net-inst-1": {} } },
   });
 });
 
@@ -103,6 +104,7 @@ test("direct GPU: no gpu-xserver, no bwrap privileges, WSL libs mounted, node ov
 
   expect(host.Runtime).toBeUndefined();
   expect(host.CapAdd).toBeUndefined();
+  expect(host.CapDrop).toEqual(["NET_RAW"]);
   expect(host.SecurityOpt).toBeUndefined();
   expect(host.Binds).toEqual([
     "/work/.local-data/obs-configs/inst-1/obs-studio:/home/app/.config/obs-studio",

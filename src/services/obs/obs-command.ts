@@ -17,6 +17,14 @@ const ALLOWED_REQUESTS = new Set([
   "StopStream",
 ]);
 
+// The app's scoped obs-websocket (SWIRL-431, services/proxy/obs-scoped.ts) only
+// lists and switches scenes; a leaked ticket must not stop the stream or toggle
+// sources.
+export const TOKEN_ALLOWED_REQUESTS: ReadonlySet<string> = new Set(["GetSceneList", "SetCurrentProgramScene"]);
+// obs-websocket EventSubscription mask for that socket: Scenes (1 << 2) only.
+// Grows together with TOKEN_ALLOWED_REQUESTS (Inputs events carry source settings).
+export const ALLOWED_EVENT_SUBSCRIPTIONS = 4;
+
 const CONNECT_TIMEOUT_MS = 5_000;
 
 export interface ObsCommand {
@@ -28,6 +36,8 @@ export interface ObsCommandResult {
   ok: boolean;
   response?: unknown;
   error?: string;
+  /** obs-websocket request status code (e.g. 600 ResourceNotFound) when OBS refused the request. */
+  code?: number;
 }
 
 export class ObsCommandError extends Error {
@@ -74,7 +84,7 @@ export function validateObsCommands(commands: unknown): ObsCommand[] {
 }
 
 // Connect-per-call on purpose: switches are rare (a few per stream) and the
-// handshake is <50ms on obs-net, while a pooled socket would need container
+// handshake is <50ms on the instance network, while a pooled socket would need container
 // restart/stop lifecycle handling for no measurable win. All commands in one
 // batch ride a single connection so "switch scene + toggle warning source"
 // stays atomic-ish.
@@ -112,7 +122,9 @@ export async function executeObsCommands(instance: Instance, commands: ObsComman
           const response = await obs.call(cmd.request as any, cmd.params as any);
           results.push({ ok: true, response: response ?? {} });
         } catch (err) {
-          results.push({ ok: false, error: (err as Error).message });
+          // OBSWebSocketError carries the numeric request status; other errors have no (numeric) code.
+          const code = (err as { code?: unknown }).code;
+          results.push({ ok: false, error: (err as Error).message, ...(typeof code === "number" ? { code } : {}) });
         }
       }
       debug("obs-command", `executed ${commands.length} command(s) on ${instance.container_name}`);

@@ -217,12 +217,18 @@ The server listens on `PORT` (default `3000`) and logs the port on startup.
 | `PORT` | Port the API listens on (default `3000`) |
 | `OBS_IMAGE_TAG` | Read by `docker-compose.yml`, not the app. Blank tracks `:latest`; set to `sha-<short>` to pin the node to a specific build |
 | `CADVISOR_URL` | Base URL of the cAdvisor instance used for container CPU/RAM metrics (default `http://localhost:8080`) |
-| `OBS_NETWORK` | Docker network shared with instance containers for the websocket proxy (default `obs-net`) |
+| `OBS_NETWORK` | Base name of the Docker networks: each instance gets its own bridge network `<OBS_NETWORK>-<instanceId>`, joined by this manager, so instances cannot reach each other. The manager also stays on `<OBS_NETWORK>` itself (default `obs-net`) |
+| `OBS_SHARED_CONTAINERS` | Comma-separated containers joined to every instance network, so the OBS plugin can reach them (e.g. `net,ingest`). Default empty |
+| `OIM_CONTAINER_ID` | This manager's container id or name, joined to every instance network. Default: the hostname (the container's short id in Docker) |
 | `PANEL_ORIGIN` | Comma-separated origin(s) of the StreamWizard apps that call this node from a browser, e.g. `https://streamwizard.org,https://admin.streamwizard.org`. Used for CORS, and as the only origins that may frame the Selkies viewer and pair with its relay. Default `*`: CORS stays open, but the viewer relay refuses to pair, so the apps show the viewer without their controls. Set it on every node |
+
+### Instance networks
+
+Each instance container is on its own bridge network, `<OBS_NETWORK>-<instanceId>`, so one instance cannot reach another's ports. The manager and the `OBS_SHARED_CONTAINERS` join every instance network. They rejoin at boot, and again whenever one of them is restarted. Instances that were already running before this change stay on the shared `obs-net` until their next restart. Live instances are not migrated, because changing a running container's networks drops its outgoing stream. **Restart all instances after deploying this change to complete the isolation.**
 
 ## API reference
 
-All `/instances`, `/metrics` and `/admin` REST routes require `Authorization: Bearer <node token>`. A node token is a 60-second Ed25519 JWT that web-admin or web-streamwizard signs for one call: `aud` is this node's id, `scope` is the one action it allows (`instances:control`, `files`, `ws-ticket`, `admin:instances`, ...) and `iid` names the instance on any route with an `:id`. The node verifies it with the public keys it gets from `GET /api/obs-nodes/me` (one key set per environment, so a new node needs no extra config). A token for another node, another scope or another instance is refused (`401`/`403`). `/admin` routes also need `role: "admin"` in the token and the admin role in `user_roles`.
+All `/instances`, `/metrics` and `/admin` REST routes require `Authorization: Bearer <node token>`. A node token is a 60-second Ed25519 JWT that web-admin or web-streamwizard signs for one call: `aud` is this node's id, `scope` is the one action it allows (`instances:control`, `files`, `ws-ticket`, `admin:instances`, ...) and `iid` names the instance on any route with an `:id`. The node verifies it with the public keys it gets from `GET /api/obs-nodes/me` (one key set per environment, so a new node needs no extra config). Each key carries `svc` (`web-admin`, `web-streamwizard` or `rest-api`), and a token is refused when its role or scope is not one that signer may issue (`src/services/auth/node-token-policy.ts`): only web-admin signs admin tokens, rest-api only `instances:control`. A token for another node, another scope or another instance is refused (`401`/`403`). `/admin` routes also need `role: "admin"` in the token and the admin role in `user_roles`.
 
 A Supabase session JWT is not accepted: every call needs a node token.
 
@@ -247,13 +253,13 @@ WebSocket upgrades (obs-websocket, the admin metrics stream) can't send headers,
 
 - **Auth:** required
 - **Body:** `{ "resolution"?: string }` — defaults to `"1920x1080"`.
-- **Behavior:** loads this node's config (`NODE_ID`), checks `max_instances` and `total_vram_mb` capacity, creates and starts the Docker container on the shared `obs-net` network (no host ports published), and persists the instance row.
+- **Behavior:** loads this node's config (`NODE_ID`), checks `max_instances` and `total_vram_mb` capacity, creates and starts the Docker container on its own `obs-net-<instanceId>` network (no host ports published), and persists the instance row.
 - **Response:** `201` with the full instance row. `409` if the node is at capacity or VRAM would be exceeded.
 
 ### `GET /instances/:id/obsws`
 
 - **Auth:** a ws-ticket with scope `obsws` (`?ticket=`), minted by `POST /instances/:id/ws-ticket`
-- **Behavior:** upgrades to a WebSocket and bridges it 1:1 to the instance's internal OBS websocket port (`4455`) over `obs-net`, for OBS Studio scene/source control. It's never published to the host.
+- **Behavior:** upgrades to a WebSocket and bridges it 1:1 to the instance's internal OBS websocket port (`4455`) over the instance network, for OBS Studio scene/source control. It's never published to the host.
 - Closes with code `4404` immediately after upgrading if the instance isn't found or isn't owned by the caller.
 
 ### `GET /instances/:id/selkies/`
@@ -262,7 +268,7 @@ WebSocket upgrades (obs-websocket, the admin metrics stream) can't send headers,
 - **Behavior:**
   - Static client files (anything outside `/api/`, GET or HEAD) load without the ticket. OIM serves them from its own copy of the Selkies web client, extracted from the Selkies release at image build time (`Dockerfile`, `VIEWER_WEB_ROOT`), never from the container. Keep `SELKIES_VERSION` in step with the instance image.
   - The page itself (`/`) is OIM's own entry page (`services/proxy/viewer-relay/`), not the one in the Selkies release: the Selkies core client without its dashboard, plus a relay script (`sw-relay.js`) for the app that frames it. It answers `503` with a retrying "OBS is starting" page until Selkies in the container is healthy; panels probe it with `HEAD` (no ticket) and mint only once it answers `200`. When `PANEL_ORIGIN` names origins, only those may frame it (`frame-ancestors`). See [the relay protocol](docs/PANEL_INTEGRATION.md#selkies-viewer-in-a-panel-frame).
-  - `/api/*` and the WebSocket go to the container's port `8080` over `obs-net`. They need the ticket, which the Selkies client sends as `Authorization: Bearer` on fetches (or in its own `selkies_token` cookie where it can't set a header) and as the `selkies.token.<base64url>` WebSocket subprotocol. The first use spends the ticket and opens a viewer session (`services/auth/selkies-viewer-sessions.ts`) that lives while a socket is open plus 2 minutes after the last one closes, capped at 12 hours. Every WebSocket connect checks instance ownership again (the admin role on the admin route), so revoked access ends with the socket.
+  - `/api/*` and the WebSocket go to the container's port `8080` over the instance network. They need the ticket, which the Selkies client sends as `Authorization: Bearer` on fetches (or in its own `selkies_token` cookie where it can't set a header) and as the `selkies.token.<base64url>` WebSocket subprotocol. The first use spends the ticket and opens a viewer session (`services/auth/selkies-viewer-sessions.ts`) that lives while a socket is open plus 2 minutes after the last one closes, capped at 12 hours. Every WebSocket connect checks instance ownership again (the admin role on the admin route), so revoked access ends with the socket.
   - HTTP answers from the container get `Content-Security-Policy: sandbox` and `X-Content-Type-Options: nosniff`, so they are never run as a page.
   - Incoming cookies and `Authorization` are never forwarded; the proxy adds the instance's own Selkies basic auth (rest-api's per-instance `vnc_password`), so the browser never sees it.
   - `/admin/instances/:id/selkies/` is the same for admins.

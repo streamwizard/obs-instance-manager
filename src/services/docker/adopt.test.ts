@@ -18,10 +18,18 @@ const NAME = `obs-instance-${ID}`;
 // One mutable row stands in for the database.
 let rows: Record<string, any> = {};
 let containers: any[] = [];
-const calls = { stop: [] as string[], remove: [] as string[], updates: [] as any[], persisted: [] as string[] };
+let containerStatus = "running";
+const calls = { stop: [] as string[], remove: [] as string[], updates: [] as any[], persisted: [] as string[], networkLists: 0 };
+let refreshFails = false;
 
 mock.module("@/clients/docker", () => ({
-  docker: { listContainers: async () => containers },
+  docker: {
+    listContainers: async () => containers,
+    listNetworks: async () => {
+      calls.networkLists++;
+      return [];
+    },
+  },
   isApiStopping: () => false,
   markApiStopping: () => {},
   clearApiStopping: () => {},
@@ -31,7 +39,7 @@ mock.module("@/clients/docker", () => ({
   removeContainer: async (id: string) => {
     calls.remove.push(id);
   },
-  getContainerStatus: async () => "running",
+  getContainerStatus: async () => containerStatus,
 }));
 mock.module("@/clients/streamwizard-api/instances", () => ({
   getInstanceByIdAdmin: async (id: string) => (rows[id] ? { ...rows[id] } : null),
@@ -50,7 +58,10 @@ mock.module("@/clients/streamwizard-api/instances", () => ({
 mock.module("@/clients/streamwizard-api/events", () => ({ broadcastLifecycle: () => {} }));
 mock.module("@/clients/streamwizard-api/nodes", () => ({ postReconcileReport: async () => {} }));
 mock.module("@/services/cache/instance-cache", () => ({
-  refreshNodeInstances: async () => Object.values(rows).map((r) => ({ ...r })),
+  refreshNodeInstances: async () => {
+    if (refreshFails) throw new Error("rest-api down");
+    return Object.values(rows).map((r) => ({ ...r }));
+  },
 }));
 mock.module("@/services/instances/instance-lifecycle", () => ({ restartInstance: async () => {} }));
 mock.module("@/services/metrics/influx-metrics", () => ({ trackInstanceEvent: () => {} }));
@@ -67,7 +78,7 @@ mock.module("@/services/storage/obs-config", () => ({
   removeLocalConfig: (id: string) => rm(join(BASE, id), { recursive: true, force: true }),
 }));
 
-const { handleContainerDieEvent, handleContainerStartEvent } = await import("./event-listener");
+const { handleContainerDieEvent, handleContainerStartEvent, handlePeerStartEvent } = await import("./event-listener");
 const { reconcileContainers } = await import("./reconcile");
 
 const event = (Action: string, id: string, exitCode = "143") =>
@@ -88,10 +99,13 @@ async function writeBlankDir(): Promise<void> {
 beforeEach(async () => {
   rows = { [ID]: { id: ID, user_id: "u1", node_id: "n1", container_id: "old", status: "running" } };
   containers = [];
+  containerStatus = "running";
   calls.stop = [];
   calls.remove = [];
   calls.updates = [];
   calls.persisted = [];
+  calls.networkLists = 0;
+  refreshFails = false;
   await rm(join(BASE, ID), { recursive: true, force: true });
 });
 
@@ -173,4 +187,48 @@ test("reconcile only logs an orphan with no DB row", async () => {
 
   expect(calls.remove).toEqual([]);
   expect(calls.updates).toEqual([]);
+});
+
+test("reconcile marks a start the manager died in (creating, no container) as error", async () => {
+  rows[ID] = { ...rows[ID], container_id: null, status: "creating" };
+
+  await reconcileContainers("n1");
+
+  expect(rows[ID]).toMatchObject({ container_id: null, status: "error" });
+});
+
+test("reconcile leaves a creating row whose container it just adopted running", async () => {
+  await writeConfig();
+  rows[ID] = { ...rows[ID], container_id: null, status: "creating" };
+  containers = [{ Id: "orphan", Names: [`/${NAME}`], State: "running" }];
+
+  await reconcileContainers("n1");
+
+  expect(rows[ID]).toMatchObject({ container_id: "orphan", status: "running" });
+});
+
+test("reconcile marks a creating row whose container exited as error", async () => {
+  rows[ID] = { ...rows[ID], container_id: "exited", status: "creating" };
+  containerStatus = "stopped";
+
+  await reconcileContainers("n1");
+
+  expect(rows[ID]).toMatchObject({ container_id: "exited", status: "error" });
+});
+
+test("reconcile rejoins instance networks even when the DB read fails", async () => {
+  refreshFails = true;
+  await expect(reconcileContainers("n1")).rejects.toThrow("rest-api down");
+  expect(calls.networkLists).toBe(1);
+});
+
+test("a start of a shared container rejoins the instance networks, other starts do not", async () => {
+  process.env.OBS_SHARED_CONTAINERS = "net,ingest";
+  const start = (name: string) => JSON.stringify({ Action: "start", Actor: { ID: "abc123", Attributes: { name } } });
+  await handlePeerStartEvent(start("ingest"));
+  expect(calls.networkLists).toBe(1);
+  await handlePeerStartEvent(start(NAME));
+  await handlePeerStartEvent(JSON.stringify({ Action: "die", Actor: { ID: "abc123", Attributes: { name: "net" } } }));
+  expect(calls.networkLists).toBe(1);
+  delete process.env.OBS_SHARED_CONTAINERS;
 });

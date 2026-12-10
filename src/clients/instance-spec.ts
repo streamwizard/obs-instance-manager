@@ -91,9 +91,9 @@ export interface ContainerSpecInput {
 function selkiesEnv(resolution: string, overrides: Record<string, string>): string[] {
   const [width, height] = resolution.split("x");
   // Same settings the SW-202 evaluation settled on (obs-cloud-selkies'
-  // docker-compose.yml). Basic auth stays on (the image enforces it): every
-  // instance shares obs-net, so without it one container could reach
-  // another tenant's desktop directly.
+  // docker-compose.yml). Basic auth stays on (the image enforces it): instances
+  // are on their own networks, but the manager and shared containers (rest-api,
+  // ingest) join every one, and older instances may still share obs-net.
   //
   // The viewer is a fixed product, not a remote-desktop toolbox: no sidebar
   // or buttons, and the stream settings are locked so a value a
@@ -165,6 +165,8 @@ export function buildContainerSpec(input: ContainerSpecInput, rt: InstanceRuntim
       // which is also all Docker Desktop needs.
       ...(xserver ? { Runtime: "nvidia" } : {}),
       ShmSize: input.shmBytes,
+      // bwrap does not need NET_RAW; dropping it blocks ARP and raw-socket spoofing.
+      CapDrop: ["NET_RAW"],
       ...(xserver
         ? {
             // SYS_ADMIN is required by OBS's browser-source plugin, which ships a

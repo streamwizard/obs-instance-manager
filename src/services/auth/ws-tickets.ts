@@ -15,13 +15,15 @@ import { randomBytes } from "node:crypto";
 // API or WebSocket request, which turns it into a viewer session
 // (services/auth/selkies-viewer-sessions.ts). It gets a longer TTL because the
 // page may sit on OIM's "OBS is starting" screen before that first request.
-export type TicketScope = "metrics" | "obsws" | "selkies";
+// "obsctl" opens the scoped obs-websocket proxy (/obs/instances/:id/ws) for the
+// app, minted with an obs:command node token.
+export type TicketScope = "metrics" | "obsws" | "selkies" | "obsctl";
 
 export interface Ticket {
   userId: string;
   scope: TicketScope;
   // null for node-wide scopes like "metrics"; the instance id for the
-  // per-instance obsws/selkies proxies.
+  // per-instance obsws/obsctl/selkies proxies.
   instanceId: string | null;
   expiresAt: number;
 }
