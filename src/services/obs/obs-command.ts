@@ -17,13 +17,19 @@ const ALLOWED_REQUESTS = new Set([
   "StopStream",
 ]);
 
-// The app's scoped obs-websocket (SWIRL-431, services/proxy/obs-scoped.ts) only
-// lists and switches scenes; a leaked ticket must not stop the stream or toggle
-// sources.
-export const TOKEN_ALLOWED_REQUESTS: ReadonlySet<string> = new Set(["GetSceneList", "SetCurrentProgramScene"]);
-// obs-websocket EventSubscription mask for that socket: Scenes (1 << 2) only.
-// Grows together with TOKEN_ALLOWED_REQUESTS (Inputs events carry source settings).
-export const ALLOWED_EVENT_SUBSCRIPTIONS = 4;
+// The app's scoped obs-websocket (SWIRL-431, services/proxy/obs-scoped.ts) lists
+// and switches scenes and shows/hides scene items (SWIRL-50); a leaked ticket
+// must not stop the stream or change source settings.
+export const TOKEN_ALLOWED_REQUESTS: ReadonlySet<string> = new Set([
+  "GetSceneList",
+  "SetCurrentProgramScene",
+  "GetSceneItemList",
+  "SetSceneItemEnabled",
+]);
+// obs-websocket EventSubscription mask for that socket: Scenes (1 << 2) and
+// SceneItems (1 << 7). Grows together with TOKEN_ALLOWED_REQUESTS (Inputs events
+// carry source settings, so they stay out).
+export const ALLOWED_EVENT_SUBSCRIPTIONS = (1 << 2) | (1 << 7);
 
 const CONNECT_TIMEOUT_MS = 5_000;
 

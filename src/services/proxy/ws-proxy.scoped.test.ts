@@ -102,7 +102,7 @@ test("scoped socket: Hello stripped, Identify authenticated, allowlist enforced"
   const sha = (s: string) => createHash("sha256").update(s).digest("base64");
   expect(fakeReceived[0]).toEqual({
     op: 1,
-    d: { rpcVersion: 1, eventSubscriptions: 4, authentication: sha(sha(PASSWORD + AUTH.salt) + AUTH.challenge) },
+    d: { rpcVersion: 1, eventSubscriptions: 132, authentication: sha(sha(PASSWORD + AUTH.salt) + AUTH.challenge) },
   });
 
   ws.send(JSON.stringify({ op: 6, d: { requestType: "GetSceneList", requestId: "r1" } }));
