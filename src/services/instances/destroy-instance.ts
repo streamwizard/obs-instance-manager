@@ -1,4 +1,4 @@
-import { clearApiStopping, markApiStopping, removeContainer, stopContainer } from "@/clients/docker";
+import { clearApiStopping, findContainerByName, markApiStopping, removeContainer, stopContainer } from "@/clients/docker";
 import { forgetInstanceStorage } from "@/clients/s3";
 import { deleteInstance } from "@/clients/streamwizard-api/instances";
 import { removeLocalConfig, removeS3Config } from "@/services/storage/obs-config";
@@ -13,8 +13,11 @@ export async function destroyInstance(instance: Instance): Promise<void> {
   const id = instance.id;
 
   await withInstanceLock(id, async () => {
-    if (instance.container_id) {
-      const containerId = instance.container_id;
+    // container_id is null after an out-of-band `docker restart` (the die
+    // handler clears it, nothing writes it back), so look the container up by name.
+    const containerId =
+      instance.container_id ?? (await findContainerByName(instance.container_name).catch(() => null))?.id;
+    if (containerId) {
       markApiStopping(containerId);
       try {
         await stopContainer(containerId).catch((e) =>

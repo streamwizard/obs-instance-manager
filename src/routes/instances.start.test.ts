@@ -77,6 +77,7 @@ mock.module("@/services/instances/twitch", () => ({
   },
 }));
 mock.module("@/clients/docker", () => ({
+  findContainerByName: async () => null,
   createContainer: async () => {
     calls.createContainer++;
     return "container-1";

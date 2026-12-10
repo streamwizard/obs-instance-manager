@@ -5,6 +5,8 @@ import { trackInstanceEvent } from "@/services/metrics/influx-metrics";
 import { attachInstance, detachInstance } from "@/services/obs/obs-event-listener";
 import { persistAndRemoveLocalConfig } from "@/services/storage/obs-config";
 import { handleGpuXserverEvent, queueIfGpuCorrelated } from "@/services/docker/gpu-recovery";
+import { adoptOrRemoveContainer } from "@/services/docker/adopt";
+import { CONTAINER_RESTART_GRACE_MS } from "@/utils/constants";
 import { withInstanceLock } from "@/utils/instance-lock";
 import { debug, log } from "@/utils/logger";
 import type { InstanceStatus } from "@/types";
@@ -42,6 +44,9 @@ export function startEventListener(): void {
           );
           handleContainerDieEvent(line).catch((e) =>
             debug("docker", `failed to handle container die event: ${e?.message ?? e}`)
+          );
+          handleContainerStartEvent(line).catch((e) =>
+            debug("docker", `failed to handle container start event: ${e?.message ?? e}`)
           );
           handleObsSceneWatchEvent(line).catch((e) =>
             debug("docker", `failed to handle obs scene watch event: ${e?.message ?? e}`)
@@ -91,7 +96,22 @@ async function handleObsSceneWatchEvent(rawLine: string): Promise<void> {
   attachInstance(instance);
 }
 
-async function handleContainerDieEvent(rawLine: string): Promise<void> {
+// A start the API did not do (row has no container_id): an out-of-band
+// `docker restart`. API starts write container_id first, so they are left alone.
+export async function handleContainerStartEvent(rawLine: string): Promise<void> {
+  const event = JSON.parse(rawLine);
+  if (event.Action !== "start") return;
+
+  const instanceId = instanceIdFromContainerName(event.Actor?.Attributes?.name ?? "");
+  const containerId: string | undefined = event.Actor?.ID;
+  if (!instanceId || !containerId || isApiStopping(containerId)) return;
+
+  const instance = await getInstanceByIdAdmin(instanceId);
+  if (!instance || instance.container_id) return;
+  await adoptOrRemoveContainer(instance, containerId, "start_event");
+}
+
+export async function handleContainerDieEvent(rawLine: string): Promise<void> {
   const event = JSON.parse(rawLine);
   // The event stream also carries "start" events (for gpu-xserver
   // recovery, see handleGpuXserverEvent/startEventListener) -- this handler
@@ -142,9 +162,12 @@ async function handleContainerDieEvent(rawLine: string): Promise<void> {
   // out-of-band exits. Locked so it can't interleave with an autosave or a
   // start; a start that ran first (auto-resume, user) already owns the dir
   // again, so skip if the instance has a container by the time we get in.
+  // The grace period gives an out-of-band restart's start event time to re-link.
+  await new Promise((resolve) => setTimeout(resolve, CONTAINER_RESTART_GRACE_MS));
   await withInstanceLock(updated.id, async () => {
     const current = await getInstanceByIdAdmin(updated.id);
-    if (current?.container_id) {
+    // No row: deleted during the grace period, destroyInstance already cleaned up.
+    if (!current || current.container_id) {
       debug("docker", `skipping config push after exit for ${updated.id}, it was restarted`);
       return;
     }

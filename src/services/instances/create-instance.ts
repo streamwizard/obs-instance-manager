@@ -8,6 +8,7 @@ import { refreshNode } from "@/services/cache/node-cache";
 import { pullObsConfig, injectStreamKey, injectObsWsPassword } from "@/services/storage/obs-config";
 import { syncPlugins } from "@/services/storage/plugins";
 import { requireStreamKey } from "@/services/instances/twitch";
+import { issuePluginTokenOrNull } from "@/services/instances/plugin-token";
 import { getInstanceSecrets } from "@/services/cache/instance-secrets-cache";
 import { debug, log } from "@/utils/logger";
 import type { Instance } from "@/types";
@@ -146,12 +147,15 @@ export async function createInstance(userId: string, input: CreateInstanceInput)
 
     if (streamKey) await injectStreamKey(instanceId, streamKey);
 
+    const pluginToken = await issuePluginTokenOrNull(instanceId);
+
     containerId = await createContainer({
       instanceId,
       containerName,
       resolution: planLimits.resolution,
       obsWsPassword,
       viewerPassword,
+      pluginToken,
       memory_mb: planLimits.memory_mb,
       cpu_quota: planLimits.cpu_quota,
       shm_size: planLimits.shm_size,

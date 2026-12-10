@@ -7,6 +7,7 @@ const input: ContainerSpecInput = {
   resolution: "1920x1080",
   obsWsPassword: "ws-pw",
   viewerPassword: "viewer-pw",
+  pluginToken: null,
   memory_mb: 4096,
   cpu_quota: 2,
   shmBytes: 2 * 1024 ** 3,
@@ -120,4 +121,15 @@ test("software GL in direct mode skips the WSL mount", () => {
 
 test("a typo in a mode fails loudly instead of silently falling back", () => {
   expect(() => runtimeFromEnv({ OBS_GPU_MODE: "wsl" })).toThrow(/OBS_GPU_MODE/);
+});
+
+test("plugin token: token and rest-api base go in as env, after everything else", () => {
+  const rt = runtimeFromEnv({ REST_API_URL: "https://api.example", SELKIES_X: "1" });
+  const env = buildContainerSpec({ ...input, pluginToken: "swlp_abc" }, rt).Env ?? [];
+  expect(env.slice(-2)).toEqual(["SWL_PLUGIN_TOKEN=swlp_abc", "SWL_API_URL=https://api.example"]);
+});
+
+test("no plugin token: neither plugin variable is set", () => {
+  const env = buildContainerSpec(input, runtimeFromEnv({ REST_API_URL: "https://api.example" })).Env ?? [];
+  expect(env.some((e) => e.startsWith("SWL_"))).toBe(false);
 });
