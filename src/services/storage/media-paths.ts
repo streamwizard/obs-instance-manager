@@ -123,3 +123,26 @@ export async function openFile(dir: FileHandle, name: string): Promise<{ file: F
     await p.close();
   }
 }
+
+// Streams from the descriptor; closes it on EOF, read error and client cancel.
+export function handleStream(handle: FileHandle): ReadableStream<Uint8Array> {
+  const close = () => handle.close().catch(() => {});
+  return new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      try {
+        const buf = new Uint8Array(64 * 1024);
+        const { bytesRead } = await handle.read(buf, 0, buf.byteLength, null);
+        if (bytesRead === 0) {
+          await close();
+          controller.close();
+        } else {
+          controller.enqueue(buf.subarray(0, bytesRead));
+        }
+      } catch (err) {
+        await close();
+        controller.error(err);
+      }
+    },
+    cancel: close,
+  });
+}

@@ -11,6 +11,7 @@ process.env.NODE_API_KEY ??= "test";
 const updates: Record<string, unknown>[] = [];
 const lifecycle: string[] = [];
 mock.module("@/clients/streamwizard-api/instances", () => ({
+  getInstanceByIdAdmin: async () => instance,
   updateInstance: async (_id: string, patch: Record<string, unknown>) => {
     updates.push(patch);
     return { ...instance, ...patch };

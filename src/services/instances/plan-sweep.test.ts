@@ -1,12 +1,12 @@
 import { test, expect, mock, beforeEach } from "bun:test";
 
-// The plan sweep stops exactly what rest-api lists, skips anything mid-start
-// or mid-stop, and stops nothing when rest-api can't answer (SW-478).
+// The plan sweep stops exactly what rest-api lists, skips rows that are no
+// longer running, and stops nothing when rest-api can't answer (SW-478). A
+// locked instance is not skipped (SWIRL-452, see plan-sweep.upload.test.ts).
 let unentitled: string[] = [];
 let listFails = false;
 const rows: Record<string, { id: string; user_id: string; status: string; container_id: string | null }> = {};
 const stopped: string[] = [];
-const locked = new Set<string>();
 
 mock.module("@/clients/streamwizard-api/instances", () => ({
   listUnentitledInstanceIds: async () => {
@@ -15,14 +15,11 @@ mock.module("@/clients/streamwizard-api/instances", () => ({
   },
   getInstanceByIdAdmin: async (id: string) => rows[id] ?? null,
 }));
-mock.module("@/utils/instance-lock", () => ({
-  isInstanceLocked: (id: string) => locked.has(id),
-}));
 mock.module("@/services/instances/stop-instance", () => ({
-  stopInstance: async (instance: { id: string }) => {
+  stopInstanceIfCurrent: async (instance: { id: string }) => {
     if (instance.id === "i-boom") throw new Error("docker said no");
     stopped.push(instance.id);
-    return instance;
+    return { stopped: true, row: instance };
   },
 }));
 
@@ -36,7 +33,6 @@ beforeEach(() => {
   unentitled = [];
   listFails = false;
   stopped.length = 0;
-  locked.clear();
   for (const id of Object.keys(rows)) delete rows[id];
 });
 
@@ -48,12 +44,10 @@ test("stops every listed running instance", async () => {
   expect(stopped).toEqual(["i-1", "i-2"]);
 });
 
-test("skips locked instances and rows that are no longer running", async () => {
-  running("i-1");
+test("skips rows that are no longer running", async () => {
   running("i-2");
   rows["i-3"] = { id: "i-3", user_id: "u", status: "stopped", container_id: null };
-  locked.add("i-1");
-  unentitled = ["i-1", "i-2", "i-3", "i-gone"];
+  unentitled = ["i-2", "i-3", "i-gone"];
   expect(await sweepUnentitledInstances()).toEqual(["i-2"]);
 });
 

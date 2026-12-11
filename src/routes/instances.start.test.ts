@@ -48,6 +48,7 @@ mock.module("@/clients/streamwizard-api/instances", () => ({
   updateInstance: async (_id: string, patch: Record<string, unknown>) => ({ ...calls.insert[0], ...patch }),
   getInstanceById: async (id: string) => (id === "i-1" ? { ...stoppedInstance } : null),
   listUserInstances: async () => [],
+  getInstanceByIdAdmin: async () => null,
 }));
 mock.module("@/clients/streamwizard-api/users", () => ({
   canInteractCloudObs: async () => {

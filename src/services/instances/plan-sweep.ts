@@ -3,8 +3,7 @@
 // fires an event for that last one). rest-api decides who that is; a failed
 // lookup throws, so a rest-api outage stops nothing.
 import { getInstanceByIdAdmin, listUnentitledInstanceIds } from "@/clients/streamwizard-api/instances";
-import { stopInstance } from "@/services/instances/stop-instance";
-import { isInstanceLocked } from "@/utils/instance-lock";
+import { stopInstanceIfCurrent } from "@/services/instances/stop-instance";
 import { PLAN_SWEEP_INTERVAL_MS } from "@/utils/constants";
 import { log } from "@/utils/logger";
 
@@ -21,13 +20,13 @@ export async function sweepUnentitledInstances(): Promise<string[]> {
   const ids = await listUnentitledInstanceIds();
   const stopped: string[] = [];
   for (const id of ids) {
-    // Already starting or stopping: leave it to that operation. The next pass
-    // picks it up if it is still running then.
-    if (isInstanceLocked(id)) continue;
+    // No skip for a locked instance: an owner's open upload must not keep it
+    // running. stopInstance re-reads the row under the lock, so a stop already
+    // in flight is not repeated.
     try {
       const instance = await getInstanceByIdAdmin(id);
       if (!instance?.container_id || instance.status !== "running") continue;
-      await stopInstance(instance);
+      if (!(await stopInstanceIfCurrent(instance)).stopped) continue;
       log("info", "stopped instance without an active plan", { instanceId: id, userId: instance.user_id });
       stopped.push(id);
     } catch (err) {

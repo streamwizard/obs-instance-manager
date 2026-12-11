@@ -1,9 +1,11 @@
 // SWIRL-449: the OBS container can swap a verified media dir for a symlink
 // between the manager's check and its file op. These tests do that swap from
 // the walk's test hook and assert nothing in another instance's dir is read,
-// moved, deleted, listed or pushed to S3.
-import { afterAll, beforeEach, describe, expect, mock, test } from "bun:test";
-import { mkdir, mkdtemp, readdir, readFile, rename, rm, symlink, writeFile } from "node:fs/promises";
+// moved, deleted, listed or pushed to S3. SWIRL-450's descriptor tests (final
+// name swapped after the open, cancel closes the fd, chown via the handle) and
+// SWIRL-452's commit re-read are at the end.
+import { afterAll, beforeEach, describe, expect, mock, spyOn, test } from "bun:test";
+import { lstat, mkdir, mkdtemp, open, readdir, readFile, rename, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -25,12 +27,16 @@ mock.module("@/services/storage/s3-objects", () => ({
 const sync = await import("@/services/storage/obs-config/media-sync");
 mock.module("@/services/storage/obs-config", () => ({ localMediaDir: mediaDir, ...sync }));
 const s3Text = (rel: string) => new TextDecoder().decode(s3.get(`obs-media/u/a/${rel}`));
-mock.module("@/clients/streamwizard-api/instances", () => ({ updateInstance: async () => {} }));
+mock.module("@/clients/streamwizard-api/instances", () => ({
+  updateInstance: async () => {},
+  // SWIRL-452: the upload commit re-reads the row.
+  getInstanceByIdAdmin: async () => ({ status: "running", container_id: "c1" }),
+}));
 
 const { deleteFile, getListing, renameFile, resolveDownload, uploadFile } = await import("@/services/storage/media");
-const { lexicalClean, testHooks } = await import("@/services/storage/media-paths");
+const { lexicalClean, openFile, openRoot, testHooks } = await import("@/services/storage/media-paths");
 
-const A = { id: "a", user_id: "u", storage_quota_mb: 10 };
+const A = { id: "a", user_id: "u", storage_quota_mb: 10, container_id: "c1" };
 const B_FILE = "B-SECRET";
 // 1x1 PNG header is enough for the magic-byte sniff.
 const PNG = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0x0d, 0x49, 0x48, 0x44, 0x52, 1, 2]);
@@ -71,8 +77,8 @@ const before = ["f.png=B-SECRET", "other.png=B-SECRET"];
 describe("dir swapped for a symlink after the check", () => {
   test("download reads A's file, never B's", async () => {
     swapOnOpen();
-    const { body } = await resolveDownload("a", "sub/f.png");
-    expect(await new Response(body).text()).toBe("A-FILE");
+    const { stream } = await resolveDownload("a", "sub/f.png");
+    expect(await new Response(stream).text()).toBe("A-FILE");
     expect(await snapshotB()).toEqual(before);
   });
 
@@ -150,7 +156,7 @@ describe("normal use still works", () => {
     expect((await getListing(A)).files.map((f) => f.path).sort()).toEqual(["new/deep/n.png", "sub/f.png"]);
     const dl = await resolveDownload("a", "new/deep/n.png");
     expect(dl.size).toBe(PNG.byteLength);
-    expect(new Uint8Array(await new Response(dl.body).arrayBuffer())).toEqual(PNG);
+    expect(new Uint8Array(await new Response(dl.stream).arrayBuffer())).toEqual(PNG);
     await renameFile(A, "new/deep/n.png", "moved/n.png");
     await expect(renameFile(A, "sub/f.png", "moved/n.png")).rejects.toMatchObject({ status: 409 });
     await deleteFile(A, "moved/n.png");
@@ -177,5 +183,87 @@ describe("download and listing edge cases", () => {
   test("the API refuses paths deeper than the listing counts", () => {
     expect(() => lexicalClean([...Array(33).fill("d"), "x.png"].join("/"))).toThrow("Invalid file path");
     expect(lexicalClean([...Array(32).fill("d"), "x.png"].join("/"))).toContain("x.png");
+  });
+});
+
+describe("descriptor binding (SWIRL-450)", () => {
+  const OUTSIDE = join(ROOT, "outside-secret.txt");
+  beforeEach(() => writeFile(OUTSIDE, B_FILE));
+
+  test("the open itself refuses a symlink (O_NOFOLLOW), not just the lstat check", async () => {
+    await symlink(OUTSIDE, join(mediaDir("a"), "l.png"));
+    const root = await openRoot(mediaDir("a"));
+    try {
+      expect(await openFile(root, "l.png")).toBeNull();
+    } finally {
+      await root.close();
+    }
+  });
+
+  test("a directory with a media name is 404", async () => {
+    await mkdir(join(mediaDir("a"), "dir.png"));
+    await expect(resolveDownload("a", "dir.png")).rejects.toMatchObject({ status: 404 });
+  });
+
+  test("bytes come from the checked descriptor even if the name is swapped after", async () => {
+    const name = join(mediaDir("a"), "sub", "f.png");
+    const { stream, size, name: base } = await resolveDownload("a", "sub/f.png");
+    expect(size).toBe("A-FILE".length);
+    expect(base).toBe("f.png");
+    await rename(name, join(mediaDir("a"), "sub", "moved.png"));
+    await symlink(OUTSIDE, name);
+    expect(await new Response(stream).text()).toBe("A-FILE");
+  });
+
+  test("cancelling the stream closes the descriptor", async () => {
+    await writeFile(join(mediaDir("a"), "d.png"), new Uint8Array(256 * 1024));
+    const probe = await open(join(mediaDir("a"), "d.png"));
+    const close = spyOn(Object.getPrototypeOf(probe), "close");
+    await probe.close();
+    const { stream } = await resolveDownload("a", "d.png");
+    close.mockClear(); // the walk's own dir handles are closed by now
+    const reader = stream.getReader();
+    await reader.read();
+    await reader.cancel();
+    expect(close).toHaveBeenCalledTimes(1);
+    close.mockRestore();
+  });
+
+  test("a symlink raced onto the final name is replaced, its target untouched, chown via the handle", async () => {
+    const final = join(mediaDir("a"), "e.png");
+    const probe = await open(OUTSIDE);
+    const chown = spyOn(Object.getPrototypeOf(probe), "chown");
+    await probe.close();
+
+    // Plant the symlink after the walk has checked the name, mid-stream.
+    let planted = false;
+    const body = new ReadableStream<Uint8Array>(
+      {
+        async pull(c) {
+          if (!planted) {
+            await symlink(OUTSIDE, final);
+            planted = true;
+            c.enqueue(PNG);
+          } else {
+            c.close();
+          }
+        },
+      },
+      { highWaterMark: 0 }, // no eager pull: plant only once uploadFile reads
+    );
+    await uploadFile(A, "e.png", body, null);
+
+    expect(planted).toBe(true);
+    expect((await lstat(final)).isFile()).toBe(true);
+    expect(new Uint8Array(await readFile(final))).toEqual(PNG);
+    expect(await readFile(OUTSIDE, "utf8")).toBe(B_FILE);
+    expect(chown).toHaveBeenCalledTimes(1);
+    expect(chown).toHaveBeenCalledWith(1000, 1000);
+    chown.mockRestore();
+  });
+
+  test("media.ts never chowns by name", async () => {
+    const src = await readFile(join(import.meta.dir, "media.ts"), "utf8");
+    expect(src).not.toMatch(/(^|[^.])\bchown\(/m);
   });
 });
