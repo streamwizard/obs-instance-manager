@@ -4,6 +4,7 @@ import {
   OBS_PLUGIN_CONFIG_MAX_BYTES,
   OBS_SYNC_MAX_FILES,
 } from "@/utils/constants";
+import type { ManifestEntry } from "./manifest";
 
 // ── Per-instance storage budget ─────────────────────────────────────────────
 // The container writes media/ and obs-studio/ itself, past the files API's
@@ -73,10 +74,24 @@ export class SyncBudget {
     return true;
   }
 
-  // Keys that fit, in listing order, for a pull: the rest stay in S3 but are
-  // not restored, so a prefix filled past the quota can't come back whole.
-  fit(objects: { key: string; size: number }[], prefix: string, capped: boolean): string[] {
-    return objects.filter((o) => this.take(o.key.slice(prefix.length), o.size, null, capped)).map((o) => o.key);
+  // Keys that fit, in listing order, for a pull. The rest are not restored
+  // but tracked as in S3 and not local (mtimeMs -1 never matches a file), so
+  // push counts them and the next deleting push removes them: S3 settles back
+  // within the quota. A path the template layer already holds keeps its
+  // template entry instead, so the template copy isn't pushed over the user's.
+  fit(
+    objects: { key: string; size: number }[],
+    prefix: string,
+    capped: boolean,
+    entries: Record<string, ManifestEntry>,
+  ): string[] {
+    const keys: string[] = [];
+    for (const o of objects) {
+      const rel = o.key.slice(prefix.length);
+      if (this.take(rel, o.size, null, capped)) keys.push(o.key);
+      else entries[rel] ??= { size: o.size, mtimeMs: -1, hash: "", source: "overlay" };
+    }
+    return keys;
   }
 
   get exceeded(): boolean {

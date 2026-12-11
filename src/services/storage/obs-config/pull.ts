@@ -92,7 +92,7 @@ export async function pullObsConfig(
   const budget = new SyncBudget(quotaBytes(quotaMb));
   const prefix = s3Prefix(userId, instanceId);
   const { keep: listed, junk } = splitByPolicy(await listObjects(prefix), prefix, isSyncedConfigPath);
-  const keep = budget.fit(listed, prefix, true);
+  const keep = budget.fit(listed, prefix, true, manifest.config);
   await downloadPrefix(keep, prefix, localBase, {
     entries: manifest.config,
     source: "overlay",
@@ -120,7 +120,7 @@ async function pullObsMedia(userId: string, instanceId: string, manifest: SyncMa
 
   const prefix = s3MediaPrefix(userId, instanceId);
   const { keep: listed, junk } = splitByPolicy(await listObjects(prefix), prefix, isSyncedMediaPath);
-  const keep = budget.fit(listed, prefix, false);
+  const keep = budget.fit(listed, prefix, false, manifest.media);
   await downloadPrefix(keep, prefix, localBase, {
     entries: manifest.media,
     source: "overlay",

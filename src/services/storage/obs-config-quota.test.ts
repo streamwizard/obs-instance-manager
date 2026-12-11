@@ -226,13 +226,21 @@ describe("pull quota", () => {
     expect(await has(join(mediaDir, "b.mp4"))).toBe(false);
     expect(usage).toEqual([7000]);
     expect(warnings.at(-1)!.meta).toMatchObject({ usedBytes: 7000, overQuotaFiles: 2, overQuotaBytes: 6000 });
-    // Not restored, but not deleted either.
+    // Not restored, and kept while OBS runs (autosave doesn't delete)...
     expect(bucket.has(`${MEDIA}b.mp4`)).toBe(true);
-
     reset();
-    await pushObsConfig(USER, ID, QUOTA_MB);
+    await pushObsConfig(USER, ID, QUOTA_MB, { deletes: false });
     expect(puts).toEqual([]);
     expect(deleted).toEqual([]);
+
+    // ...but the final push removes them, so S3 is back within the quota.
+    await pushObsConfig(USER, ID, QUOTA_MB);
+    expect(puts).toEqual([]);
+    expect(deleted.sort()).toEqual([`${OVERLAY}plugin_config/obs-browser/Local Storage/leveldb/000004.log`, `${MEDIA}b.mp4`]);
+    const userTotal = [...bucket.entries()]
+      .filter(([k]) => k.startsWith(OVERLAY) || k.startsWith(MEDIA))
+      .reduce((sum, [, v]) => sum + v.byteLength, 0);
+    expect(userTotal).toBeLessThanOrEqual(QUOTA_BYTES);
   });
 });
 
