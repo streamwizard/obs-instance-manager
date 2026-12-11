@@ -1,4 +1,4 @@
-import { constants as C } from "node:fs";
+import { constants as C, type Stats } from "node:fs";
 import { lstat, mkdir, open, realpath, type FileHandle } from "node:fs/promises";
 import { MediaError } from "@/services/storage/media-error";
 
@@ -83,10 +83,13 @@ export async function openParent(base: string, relPath: string, create = false):
   let dir = await openRoot(base);
   try {
     for (let i = 0; i < parts.length; i++) {
-      const next = await openSubdir(dir, parts[i]!, create);
-      await dir.close();
-      dir = next as FileHandle;
-      if (!next) return null;
+      const prev = dir;
+      try {
+        dir = (await openSubdir(prev, parts[i]!, create)) as FileHandle;
+      } finally {
+        await prev.close().catch(() => {});
+      }
+      if (!dir) return null;
       await testHooks.afterOpenDir?.(parts.slice(0, i + 1).join("/"));
     }
     // The final name must not be a symlink either (matches the old behaviour).
@@ -97,5 +100,22 @@ export async function openParent(base: string, relPath: string, create = false):
   } catch (e) {
     await dir?.close().catch(() => {});
     throw e;
+  }
+}
+
+const O_PATH = 0o10000000; // Linux; node:fs does not export it
+
+// Opens a regular file under a verified dir for reading, or null if it is not
+// one. O_PATH first, so no FIFO/device open handler runs as root; then reopen
+// that exact inode through its fd. Caller closes `file`.
+export async function openFile(dir: FileHandle, name: string): Promise<{ file: FileHandle; st: Stats } | null> {
+  const p = await open(at(dir, name), O_PATH | C.O_NOFOLLOW).catch(() => null);
+  if (!p) return null;
+  try {
+    if (!(await p.stat()).isFile()) return null;
+    const file = await open(`/proc/self/fd/${p.fd}`, C.O_RDONLY | C.O_NOCTTY);
+    return { file, st: await file.stat() };
+  } finally {
+    await p.close();
   }
 }

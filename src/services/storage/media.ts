@@ -9,10 +9,10 @@
 // Every mutation runs under withInstanceLock so an upload/rename/delete can
 // never interleave with a stop's final push + removeLocalConfig, which would
 // otherwise write into (or read from) a half-deleted tree.
-import { constants as C } from "node:fs";
 import { lstat, open, readdir, rename, unlink, type FileHandle } from "node:fs/promises";
 import { Readable } from "node:stream";
 import { deleteObsMediaFile, localMediaDir, moveObsMediaFile, pushObsMediaFile } from "@/services/storage/obs-config";
+import type { MediaSource } from "@/services/storage/obs-config/media-sync";
 import { updateInstance } from "@/clients/streamwizard-api/instances";
 import { withInstanceLock } from "@/utils/instance-lock";
 import { OBS_MEDIA_MAX_FILE_BYTES } from "@/utils/constants";
@@ -24,7 +24,7 @@ import {
 } from "@/utils/media-types";
 import { debug, log } from "@/utils/logger";
 import { MediaError } from "@/services/storage/media-error";
-import { at, lexicalClean, openParent, openRoot, openSubdir, testHooks } from "@/services/storage/media-paths";
+import { at, lexicalClean, openFile, openParent, openRoot, openSubdir, testHooks } from "@/services/storage/media-paths";
 
 // OBS runs as uid/gid 1000 inside the container (obs-cloud-container Dockerfile).
 // The manager process runs as root, so files it writes land root-owned; chown
@@ -48,20 +48,32 @@ export interface MediaListing {
 
 // Recursively walks the media dir by handle (see media-paths.ts), returning
 // real files only: symlinks are skipped and a dir swapped for one is refused.
-async function walk(dir: FileHandle, prefix: string, out: MediaFile[]): Promise<void> {
+// Only "not there / not a dir" is skipped; other errors (EMFILE...) propagate
+// so a failed walk never under-reports used bytes. Dirs deeper than MAX_DEPTH
+// (container-made; uploads never nest that deep) are not walked.
+const MAX_DEPTH = 32;
+
+async function walk(dir: FileHandle, prefix: string, out: MediaFile[], depth = 0): Promise<void> {
   for (const entry of await readdir(at(dir, ""), { withFileTypes: true })) {
     const rel = prefix + entry.name;
     if (entry.isDirectory()) {
-      const sub = await openSubdir(dir, entry.name).catch(() => null);
+      if (depth >= MAX_DEPTH) continue;
+      const sub = await openSubdir(dir, entry.name).catch((e) => {
+        if (e instanceof MediaError) return null; // symlink or not a dir
+        throw e;
+      });
       if (!sub) continue;
       try {
         await testHooks.afterOpenDir?.(rel);
-        await walk(sub, `${rel}/`, out);
+        await walk(sub, `${rel}/`, out, depth + 1);
       } finally {
         await sub.close();
       }
     } else if (entry.isFile()) {
-      const st = await lstat(at(dir, entry.name)).catch(() => null);
+      const st = await lstat(at(dir, entry.name)).catch((e) => {
+        if (e.code === "ENOENT") return null;
+        throw e;
+      });
       if (st?.isFile()) out.push({ path: rel, size: st.size, modified: st.mtime.toISOString() });
     }
   }
@@ -194,6 +206,9 @@ export async function uploadFile(
       );
       await sink.close();
       await rename(tmp, at(target.dir, target.name));
+      await syncOpened(instance.id, target.dir, target.name, "media push to S3 failed after upload", (src) =>
+        pushObsMediaFile(instance.user_id, instance.id, rel, src),
+      );
     } catch (err) {
       await sink?.close().catch(() => {});
       await unlink(tmp).catch(() => {});
@@ -201,10 +216,6 @@ export async function uploadFile(
     } finally {
       await target.dir.close();
     }
-
-    await pushObsMediaFile(instance.user_id, instance.id, rel).catch((e) =>
-      log("warn", "media push to S3 failed after upload", { instanceId: instance.id, error: (e as Error).message }),
-    );
 
     log("info", "media file uploaded", { instanceId: instance.id, path: rel, bytes: written });
     return getListing(instance);
@@ -243,16 +254,15 @@ export async function renameFile(
         throw new MediaError("A file with that name already exists", 409);
       }
       await rename(at(from.dir, from.name), at(to!.dir, to!.name));
+      // Move the S3 key too, so a restart's pull doesn't resurrect the
+      // pre-rename file.
+      await syncOpened(instance.id, to!.dir, to!.name, "S3 media move failed after rename", (src) =>
+        moveObsMediaFile(instance.user_id, instance.id, from.rel, toRel, src),
+      );
     } finally {
       await from.dir.close();
       await to?.dir.close();
     }
-
-    // Move the S3 key too, so a restart's pull doesn't resurrect the
-    // pre-rename file.
-    await moveObsMediaFile(instance.user_id, instance.id, from.rel, toRel).catch((e) =>
-      log("warn", "S3 media move failed after rename", { instanceId: instance.id, error: (e as Error).message }),
-    );
 
     log("info", "media file renamed", { instanceId: instance.id, from: fromPath, to: toPath });
     return { scene_reference_warning: true };
@@ -288,6 +298,26 @@ export async function deleteFile(
   });
 }
 
+// Hands the S3 sync the file reopened through the verified dir handle, so it
+// never re-reads it by name (SWIRL-449). Best-effort, as before.
+async function syncOpened(
+  instanceId: string,
+  dir: FileHandle,
+  name: string,
+  failMsg: string,
+  sync: (src: MediaSource) => Promise<void>,
+): Promise<void> {
+  const opened = await openFile(dir, name).catch(() => null);
+  try {
+    if (!opened) throw new Error("not a regular file");
+    await sync({ path: `/proc/self/fd/${opened.file.fd}`, st: opened.st });
+  } catch (e) {
+    log("warn", failMsg, { instanceId, error: (e as Error).message });
+  } finally {
+    await opened?.file.close();
+  }
+}
+
 // Opens a single media file for download/streaming back to the browser.
 // Throws MediaError(404) if it isn't a real file. The stream reads from the
 // opened handle and closes it when done or cancelled.
@@ -297,17 +327,11 @@ export async function resolveDownload(
 ): Promise<{ body: ReadableStream<Uint8Array>; name: string; size: number }> {
   const target = await openParent(localMediaDir(instanceId), relPath);
   if (!target) throw new MediaError("File not found", 404);
-  let file: FileHandle | null = null;
   try {
-    // O_NONBLOCK so a FIFO planted by the container can't hang the open.
-    file = await open(at(target.dir, target.name), C.O_RDONLY | C.O_NOFOLLOW | C.O_NONBLOCK).catch(() => null);
-    const st = await file?.stat();
-    if (!file || !st?.isFile()) throw new MediaError("File not found", 404);
-    const body = Readable.toWeb(file.createReadStream()) as ReadableStream<Uint8Array>;
-    return { body, name: target.name, size: st.size };
-  } catch (e) {
-    await file?.close().catch(() => {});
-    throw e;
+    const opened = await openFile(target.dir, target.name);
+    if (!opened) throw new MediaError("File not found", 404);
+    const body = Readable.toWeb(opened.file.createReadStream()) as ReadableStream<Uint8Array>;
+    return { body, name: target.name, size: opened.st.size };
   } finally {
     await target.dir.close();
   }

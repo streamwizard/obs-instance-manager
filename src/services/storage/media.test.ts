@@ -1,7 +1,7 @@
 // SWIRL-449: the OBS container can swap a verified media dir for a symlink
 // between the manager's check and its file op. These tests do that swap from
 // the walk's test hook and assert nothing in another instance's dir is read,
-// moved, deleted or listed.
+// moved, deleted, listed or pushed to S3.
 import { afterAll, beforeEach, describe, expect, mock, test } from "bun:test";
 import { mkdir, mkdtemp, readdir, readFile, rename, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -10,12 +10,21 @@ import { join } from "node:path";
 const ROOT = await mkdtemp(join(tmpdir(), "media-test-"));
 const mediaDir = (id: string) => join(ROOT, id, "media");
 
-mock.module("@/services/storage/obs-config", () => ({
-  localMediaDir: mediaDir,
-  pushObsMediaFile: async () => {},
-  moveObsMediaFile: async () => {},
-  deleteObsMediaFile: async () => {},
+process.env.OBS_CONFIG_BASE = ROOT; // manifest lives here too
+
+// Fake S3: records the bytes each upload read. copyObject fails so a rename
+// takes the upload fallback, which reads the local file.
+const s3 = new Map<string, Uint8Array>();
+mock.module("@/services/storage/s3-objects", () => ({
+  uploadFile: async (key: string, path: string) => void s3.set(key, await Bun.file(path).bytes()),
+  copyObject: async () => {
+    throw new Error("no copy in test");
+  },
+  deleteKeys: async (keys: string[]) => keys,
 }));
+const sync = await import("@/services/storage/obs-config/media-sync");
+mock.module("@/services/storage/obs-config", () => ({ localMediaDir: mediaDir, ...sync }));
+const s3Text = (rel: string) => new TextDecoder().decode(s3.get(`obs-media/u/a/${rel}`));
 mock.module("@/clients/streamwizard-api/instances", () => ({ updateInstance: async () => {} }));
 
 const { deleteFile, getListing, renameFile, resolveDownload, uploadFile } = await import("@/services/storage/media");
@@ -47,6 +56,7 @@ function swapOnOpen(dir = "sub", skip = 0) {
 
 beforeEach(async () => {
   testHooks.afterOpenDir = undefined;
+  s3.clear();
   await rm(ROOT, { recursive: true, force: true });
   for (const id of ["a", "b"]) await mkdir(join(mediaDir(id), "sub"), { recursive: true });
   await writeFile(join(mediaDir("a"), "sub", "f.png"), "A-FILE");
@@ -78,6 +88,7 @@ describe("dir swapped for a symlink after the check", () => {
     await renameFile(A, "sub/f.png", "moved.png");
     expect(await snapshotB()).toEqual(before);
     expect(await readFile(join(mediaDir("a"), "moved.png"), "utf8")).toBe("A-FILE");
+    expect(s3Text("moved.png")).toBe("A-FILE");
   });
 
   test("rename into the swapped dir does not land in B", async () => {
@@ -86,6 +97,8 @@ describe("dir swapped for a symlink after the check", () => {
     await renameFile(A, "top.png", "sub/new.png");
     expect(await snapshotB()).toEqual(before);
     expect(await readFile(join(mediaDir("a"), "sub-moved", "new.png"), "utf8")).toBe("A-TOP");
+    // The S3 sync reads the file it renamed, not whatever "sub/new.png" now names.
+    expect(s3Text("sub/new.png")).toBe("A-TOP");
   });
 
   test("upload does not write into B", async () => {
@@ -94,6 +107,8 @@ describe("dir swapped for a symlink after the check", () => {
     expect(await snapshotB()).toEqual(before);
     // The write landed in the dir the walk held (A's, now renamed).
     expect(new Uint8Array(await readFile(join(mediaDir("a"), "sub-moved", "f.png")))).toEqual(PNG);
+    // S3 got A's upload, not B's file now behind the "sub/f.png" name.
+    expect(s3.get("obs-media/u/a/sub/f.png")).toEqual(PNG);
   });
 
   test("listing does not list B's files", async () => {
@@ -143,5 +158,19 @@ describe("normal use still works", () => {
     await expect(resolveDownload("a", "missing/x.png")).rejects.toMatchObject({ status: 404 });
     // No upload temp files left behind.
     expect((await readdir(join(mediaDir("a"), "new", "deep"))).length).toBe(0);
+  });
+});
+
+describe("download and listing edge cases", () => {
+  test("a FIFO is refused without blocking", async () => {
+    await Bun.$`mkfifo ${join(mediaDir("a"), "p.png")}`;
+    await expect(resolveDownload("a", "p.png")).rejects.toMatchObject({ status: 404 });
+  });
+
+  test("listing stops at the depth cap", async () => {
+    const deep = join(mediaDir("a"), ...Array(40).fill("d"));
+    await mkdir(deep, { recursive: true });
+    await writeFile(join(deep, "x.png"), "x");
+    expect((await getListing(A)).files.map((f) => f.path)).toEqual(["sub/f.png"]);
   });
 });
