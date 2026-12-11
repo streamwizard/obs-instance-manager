@@ -185,7 +185,7 @@ export async function handleContainerDieEvent(rawLine: string): Promise<void> {
       debug("docker", `skipping config push after exit for ${updated.id}, it was restarted`);
       return;
     }
-    await persistAndRemoveLocalConfig(updated.user_id, updated.id);
+    await persistAndRemoveLocalConfig(updated.user_id, updated.id, current.storage_quota_mb);
   }).catch((e) =>
     log("warn", "obs config push failed after out-of-band container exit", {
       instanceId: updated.id,

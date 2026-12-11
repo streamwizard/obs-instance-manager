@@ -32,7 +32,7 @@ async function autosaveRunningInstanceConfigs(): Promise<void> {
       debug("autosave", `skipping ${instance.id}, another operation holds its lock`);
       return;
     }
-    await withInstanceLock(instance.id, () => pushObsConfig(instance.user_id, instance.id, { deletes: false }))
+    await withInstanceLock(instance.id, () => pushObsConfig(instance.user_id, instance.id, instance.storage_quota_mb, { deletes: false }))
       .then(() => pushed++)
       .catch((e) =>
         log("warn", "config autosave push failed", {

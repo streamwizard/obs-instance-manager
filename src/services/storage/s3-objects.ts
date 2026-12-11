@@ -74,8 +74,10 @@ export async function downloadToFile(key: string, localPath: string): Promise<bo
   return true;
 }
 
+// Sends exactly `size` bytes: the caller checked that size against the quota,
+// and a running container can keep growing the file after that.
 export async function uploadFile(key: string, localPath: string, size: number): Promise<void> {
-  const file = Bun.file(localPath);
+  const file = Bun.file(localPath).slice(0, size);
   if (size <= SINGLE_PUT_MAX_BYTES) {
     await s3ForKey(key).send(
       new PutObjectCommand({

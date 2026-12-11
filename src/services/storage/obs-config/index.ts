@@ -7,9 +7,10 @@
 //   media-sync.ts  single-file media ops for the file-manager routes
 //   secrets.ts     ws password / stream key injection
 //   cleanup.ts     local dir + S3 prefix removal
-export { localMediaDir } from "./paths";
+export { localConfigDir, localMediaDir } from "./paths";
 export { pushObsConfig, persistAndRemoveLocalConfig, type PushOptions } from "./push";
 export { pullObsConfig } from "./pull";
+export { s3OnlyBytes } from "./manifest";
 export { pushObsMediaFile, moveObsMediaFile, deleteObsMediaFile } from "./media-sync";
 export { injectObsWsPassword, injectStreamKey, clearStreamKey } from "./secrets";
 export { removeLocalConfig, removeS3Config } from "./cleanup";

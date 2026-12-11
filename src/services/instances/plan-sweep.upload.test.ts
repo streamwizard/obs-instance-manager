@@ -43,6 +43,8 @@ mock.module("@/clients/streamwizard-api/plugin-token", () => ({ apiRevokePluginT
 // persistAndRemoveLocalConfig keeps the dir, so the test sees what the upload left behind.
 mock.module("@/services/storage/obs-config", () => ({
   localMediaDir: () => mediaDir,
+  localConfigDir: () => `${mediaDir}-no-config`,
+  s3OnlyBytes: async () => 0,
   pushObsMediaFile: async () => {
     pushes++;
   },

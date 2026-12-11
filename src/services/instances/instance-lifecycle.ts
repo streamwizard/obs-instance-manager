@@ -106,7 +106,7 @@ async function doRestartInstance(instance: Instance): Promise<Instance> {
     }
 
     await Promise.all([
-      pullObsConfig(instance.user_id, instance.id, instance.config_template ?? undefined).catch((e) =>
+      pullObsConfig(instance.user_id, instance.id, instance.storage_quota_mb, instance.config_template ?? undefined).catch((e) =>
         log("warn", "obs config pull failed, starting with empty config", {
           instanceId: instance.id,
           error: (e as Error).message,

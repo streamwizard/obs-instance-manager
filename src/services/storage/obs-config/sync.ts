@@ -5,6 +5,7 @@ import { mapLimit } from "@/utils/concurrency";
 import { S3_SYNC_CONCURRENCY } from "@/utils/constants";
 import { deleteKeys, downloadToFile, uploadFile } from "@/services/storage/s3-objects";
 import { hashFile, type ManifestEntry } from "./manifest";
+import type { SyncBudget } from "./quota";
 import { pathExists } from "./paths";
 
 // Generic engine that mirrors a local dir to an S3 prefix (and back), driven
@@ -15,7 +16,7 @@ const MAX_KEY_BYTES = 1024;
 
 // ── Local walk ──────────────────────────────────────────────────────────────
 
-interface LocalFile {
+export interface LocalFile {
   abs: string;
   rel: string; // "/"-separated, same shape as the S3 key suffix
   size: number;
@@ -64,27 +65,27 @@ export interface SyncStats {
   skipped: number;
   bytes: number;
   failed: number;
+  // New or grown files left local because they'd pass the storage budget.
+  overQuota: number;
+  overQuotaBytes: number;
 }
 
-interface SyncSectionOptions {
+export interface SyncSectionOptions {
   localBase: string;
   prefix: string;
   entries: Record<string, ManifestEntry>;
   filter: (rel: string) => boolean;
   hashContent: boolean;
   deletes: boolean;
+  // Config dir: the plugin_config subtree caps apply (see quota.ts).
+  capped: boolean;
 }
 
-// Mirrors one local dir to one S3 prefix, touching only what changed since the
-// manifest was last written. Entries are only updated for operations that
-// succeeded, so failures are retried by the next push.
-export async function syncSection(opts: SyncSectionOptions): Promise<SyncStats> {
-  const stats: SyncStats = { uploaded: 0, deleted: 0, skipped: 0, bytes: 0, failed: 0 };
+// The section's files that the policy syncs; null when the dir doesn't exist.
+export async function scanSection(opts: SyncSectionOptions): Promise<LocalFile[] | null> {
   const files = await walkFiles(opts.localBase);
-  if (files === null) return stats;
-
-  const { entries } = opts;
-  const wanted = files.filter((f) => {
+  if (files === null) return null;
+  return files.filter((f) => {
     if (!opts.filter(f.rel)) return false;
     // S3 rejects keys over 1024 bytes. Such a file would fail every push and
     // keep the instance on its leftover dir forever, so skip it instead.
@@ -94,17 +95,61 @@ export async function syncSection(opts: SyncSectionOptions): Promise<SyncStats> 
     }
     return true;
   });
+}
 
-  await mapLimit(wanted, S3_SYNC_CONCURRENCY, async (f) => {
+// Charges what S3 already holds for this section, before any section uploads,
+// so new config can't take the room existing media already uses. Tracked files
+// this push is about to delete don't count; template entries aren't in the
+// user's prefix. A file that shrank counts at its new size already, so in
+// either section one file's growth isn't refused before another's shrink.
+export function chargeTracked(budget: SyncBudget, opts: SyncSectionOptions, wanted: LocalFile[] | null): void {
+  const local = new Map(wanted?.map((f) => [f.rel, f.size]));
+  for (const [rel, entry] of Object.entries(opts.entries)) {
+    const size = local.get(rel);
+    if (entry.source === "template" || (wanted && opts.deletes && size === undefined)) continue;
+    budget.keep(rel, chargedSize(entry, size), opts.capped);
+  }
+}
+
+function chargedSize(entry: ManifestEntry, localSize: number | undefined): number {
+  return Math.min(entry.size, localSize ?? entry.size);
+}
+
+// Mirrors one local dir to one S3 prefix, touching only what changed since the
+// manifest was last written. Entries are only updated for operations that
+// succeeded, so failures are retried by the next push. A file over the budget
+// keeps its old entry and S3 copy, if any.
+export async function syncSection(opts: SyncSectionOptions, wanted: LocalFile[] | null, budget: SyncBudget): Promise<SyncStats> {
+  const stats: SyncStats = { uploaded: 0, deleted: 0, skipped: 0, bytes: 0, failed: 0, overQuota: 0, overQuotaBytes: 0 };
+  if (wanted === null) return stats;
+  const { entries } = opts;
+
+  // Budget picked sequentially in path order, so what fits doesn't depend on
+  // upload timing. shortcut: a re-saved template file with unchanged content
+  // is charged before the hash shows it needs no upload; template files are
+  // KBs, refund it if that ever flags someone.
+  const changed: LocalFile[] = [];
+  for (const f of [...wanted].sort((a, b) => (a.rel < b.rel ? -1 : 1))) {
     const prev = entries[f.rel];
     if (prev && prev.size === f.size && prev.mtimeMs === f.mtimeMs) {
       stats.skipped++;
-      return;
+      continue;
     }
+    const charged = prev?.source === "overlay" ? chargedSize(prev, f.size) : null;
+    if (budget.take(f.rel, f.size, charged, opts.capped)) {
+      changed.push(f);
+    } else {
+      stats.overQuota++;
+      stats.overQuotaBytes += f.size - (charged ?? 0);
+    }
+  }
+
+  await mapLimit(changed, S3_SYNC_CONCURRENCY, async (f) => {
+    const prev = entries[f.rel];
     try {
       // OBS rewrites scene JSON on every save even when nothing changed, so a
       // new mtime alone isn't worth an upload -- compare content first.
-      const hash = opts.hashContent ? await hashFile(f.abs) : "";
+      const hash = opts.hashContent ? await hashFile(f.abs, f.size) : "";
       if (prev && hash && prev.hash === hash) {
         entries[f.rel] = { ...prev, size: f.size, mtimeMs: f.mtimeMs };
         stats.skipped++;
@@ -192,9 +237,12 @@ export async function pruneKeys(keys: string[], instanceId: string, what: string
   }
 }
 
-export function splitByPolicy(keys: string[], prefix: string, filter: (rel: string) => boolean) {
-  const keep: string[] = [];
+export function splitByPolicy<T extends { key: string }>(objects: T[], prefix: string, filter: (rel: string) => boolean) {
+  const keep: T[] = [];
   const junk: string[] = [];
-  for (const key of keys) (filter(key.slice(prefix.length)) ? keep : junk).push(key);
+  for (const o of objects) {
+    if (filter(o.key.slice(prefix.length))) keep.push(o);
+    else junk.push(o.key);
+  }
   return { keep, junk };
 }

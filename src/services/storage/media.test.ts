@@ -25,7 +25,12 @@ mock.module("@/services/storage/s3-objects", () => ({
   deleteKeys: async (keys: string[]) => keys,
 }));
 const sync = await import("@/services/storage/obs-config/media-sync");
-mock.module("@/services/storage/obs-config", () => ({ localMediaDir: mediaDir, ...sync }));
+mock.module("@/services/storage/obs-config", () => ({
+  localMediaDir: mediaDir,
+  localConfigDir: (id: string) => join(ROOT, id, "config"),
+  s3OnlyBytes: async () => 0,
+  ...sync,
+}));
 const s3Text = (rel: string) => new TextDecoder().decode(s3.get(`obs-media/u/a/${rel}`));
 mock.module("@/clients/streamwizard-api/instances", () => ({
   updateInstance: async () => {},

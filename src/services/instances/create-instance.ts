@@ -98,7 +98,7 @@ async function provision(
 ): Promise<Instance> {
   const { subscriptionId, template, obsWsPassword } = input;
 
-  await insertInstance({
+  const row = await insertInstance({
     id: instanceId,
     user_id: userId,
     node_id: nodeId,
@@ -142,7 +142,7 @@ async function provision(
   let containerId: string | null = null;
   try {
     await Promise.all([
-      pullObsConfig(userId, instanceId, planLimits.config_template ?? template).catch((e) =>
+      pullObsConfig(userId, instanceId, row.storage_quota_mb, planLimits.config_template ?? template).catch((e) =>
         log("warn", "obs config pull failed, starting with empty config", {
           instanceId,
           error: (e as Error).message,

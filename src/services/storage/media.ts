@@ -12,7 +12,15 @@
 // read from) a half-deleted tree.
 import { lstat, open, readdir, rename, unlink, type FileHandle } from "node:fs/promises";
 import { basename } from "node:path";
-import { deleteObsMediaFile, localMediaDir, moveObsMediaFile, pushObsMediaFile } from "@/services/storage/obs-config";
+import {
+  deleteObsMediaFile,
+  localConfigDir,
+  localMediaDir,
+  moveObsMediaFile,
+  pushObsMediaFile,
+  s3OnlyBytes,
+} from "@/services/storage/obs-config";
+import { isSyncedConfigPath } from "@/services/storage/obs-sync-policy";
 import type { MediaSource } from "@/services/storage/obs-config/media-sync";
 import { getInstanceByIdAdmin, updateInstance } from "@/clients/streamwizard-api/instances";
 import { withInstanceLock } from "@/utils/instance-lock";
@@ -90,6 +98,17 @@ async function listFiles(base: string): Promise<MediaFile[]> {
   return files;
 }
 
+// The quota covers the synced OBS config too (obs-config/quota.ts), which the
+// container writes outside this API, and keys a pull left in S3 over quota:
+// the same "what the instance holds" the sync writes to used_storage_bytes.
+async function nonMediaBytes(instanceId: string): Promise<number> {
+  // openRoot mkdirs; a stopped instance must not get a config dir (pull reads it as a leftover).
+  const dir = localConfigDir(instanceId);
+  const files = (await lstat(dir).catch(() => null))?.isDirectory() ? await listFiles(dir) : [];
+  const config = files.filter((f) => isSyncedConfigPath(f.path)).reduce((sum, f) => sum + f.size, 0);
+  return config + (await s3OnlyBytes(instanceId));
+}
+
 function quotaBytes(instance: { storage_quota_mb: number }): number {
   return instance.storage_quota_mb * 1024 * 1024;
 }
@@ -108,7 +127,7 @@ export async function getListing(instance: {
 }): Promise<MediaListing> {
   const base = localMediaDir(instance.id);
   const files = await listFiles(base);
-  const used = files.reduce((sum, f) => sum + f.size, 0);
+  const used = files.reduce((sum, f) => sum + f.size, 0) + (await nonMediaBytes(instance.id));
   await syncUsage(instance.id, used);
   return { files, used_bytes: used, quota_bytes: quotaBytes(instance) };
 }
@@ -154,7 +173,7 @@ export async function uploadFile(
     // Lexical check first, so a bad path never creates any dirs.
     const rel = lexicalClean(relPath);
 
-    const usedExcludingTarget = committedBytes(await listFiles(base), rel);
+    const usedExcludingTarget = committedBytes(await listFiles(base), rel) + (await nonMediaBytes(instance.id));
     const quota = quotaBytes(instance);
 
     if (declaredSize !== null) {
@@ -241,7 +260,7 @@ export async function uploadFile(
         const fresh = await getInstanceByIdAdmin(instance.id);
         if (fresh?.status !== "running" || fresh.container_id !== instance.container_id) throw stopping();
         // Another upload may have committed while this one streamed.
-        if (committedBytes(await listFiles(base), rel) + written > quota) {
+        if (committedBytes(await listFiles(base), rel) + (await nonMediaBytes(instance.id)) + written > quota) {
           throw new MediaError("Upload would exceed the storage quota", 413);
         }
         await rename(tmp, at(target.dir, target.name));
