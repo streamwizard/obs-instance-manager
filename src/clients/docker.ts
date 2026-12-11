@@ -166,7 +166,7 @@ export async function createContainer(
   });
 
   // A file, not env, so docker inspect never shows the token (SWIRL-442).
-  // entrypoint.sh moves it to tmpfs; the plugin can't work without it, so fail the start.
+  // entrypoint.sh copies it to tmpfs on every start (SWIRL-463); the plugin can't work without it, so fail the start.
   if (opts.pluginToken) {
     const tar = singleFileTar("swl-plugin-token", Buffer.from(opts.pluginToken, "utf8"));
     await container.putArchive(tar, { path: "/run" }).catch(async (err) => {
