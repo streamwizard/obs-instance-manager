@@ -222,7 +222,14 @@ describe("push quota", () => {
     await pushObsConfig(USER, ID, QUOTA_MB);
     expect(puts).toEqual([`${MEDIA}a.mp4`]);
     expect(warnings).toEqual([]);
-    expect(usage).toEqual([]);
+    expect(usage).toEqual([4000]);
+
+    // Autosave leaves the column alone; a final push back under quota clears the flag.
+    await pushObsConfig(USER, ID, QUOTA_MB, { deletes: false });
+    expect(usage).toEqual([4000]);
+    await rm(join(mediaDir, "a.mp4"));
+    await pushObsConfig(USER, ID, QUOTA_MB);
+    expect(usage).toEqual([4000, 0]);
   });
 });
 

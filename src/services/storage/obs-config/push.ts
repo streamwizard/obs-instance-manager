@@ -32,6 +32,10 @@ export async function flagOverQuota(instanceId: string, what: string, budget: Sy
     overQuotaBytes: budget.overBytes,
     files: budget.files,
   });
+  await persistUsage(instanceId, usedBytes);
+}
+
+async function persistUsage(instanceId: string, usedBytes: number): Promise<void> {
   await updateInstance(instanceId, { used_storage_bytes: usedBytes }).catch((e) =>
     log("warn", "failed to persist used_storage_bytes", { instanceId, error: (e as Error).message }),
   );
@@ -87,7 +91,11 @@ export async function pushObsConfig(
   }
   // Only a deleting push sees the real total: autosave still counts files OBS
   // removed since the last stop, which would flag a user who is within quota.
-  if (deletes && budget.exceeded) await flagOverQuota(instanceId, "config push", budget);
+  // A within-quota final push writes the total too, so an old flag clears.
+  if (deletes) {
+    if (budget.exceeded) await flagOverQuota(instanceId, "config push", budget);
+    else await persistUsage(instanceId, budget.bytes);
+  }
 
   const failed = config.failed + media.failed;
   const changed = config.uploaded + config.deleted + media.uploaded + media.deleted;
