@@ -10,8 +10,9 @@ import { syncPlugins } from "@/services/storage/plugins";
 import { requireStreamKey } from "@/services/instances/twitch";
 import { issuePluginTokenOrNull } from "@/services/instances/plugin-token";
 import { getInstanceSecrets } from "@/services/cache/instance-secrets-cache";
+import { withInstanceLock } from "@/utils/instance-lock";
 import { debug, log } from "@/utils/logger";
-import type { Instance } from "@/types";
+import type { CloudObsPlanLimits, Instance } from "@/types";
 
 // A request the node refuses before anything is provisioned (bad
 // subscription, node at capacity). Carries the HTTP status for the route.
@@ -24,8 +25,8 @@ export class CreateInstanceError extends Error {
   }
 }
 
-// The row exists but bringing the container up failed. The instance has
-// already been marked "error" and any orphaned container removed.
+// Bringing the container up failed. Any container it made has been removed
+// and the row (if it still exists) marked "error".
 export class InstanceProvisionError extends Error {}
 
 export interface CreateInstanceInput {
@@ -41,7 +42,7 @@ export interface CreateInstanceInput {
 // (user hasn't connected Twitch; the row is removed again) or
 // InstanceProvisionError (container bring-up failed).
 export async function createInstance(userId: string, input: CreateInstanceInput): Promise<Instance> {
-  const { subscriptionId, template, obsWsPassword } = input;
+  const { subscriptionId } = input;
 
   // refreshNode, not the cached read: max_instances/max_encoder_sessions gate
   // authorization here rather than feeding telemetry, so an admin raising
@@ -80,10 +81,27 @@ export async function createInstance(userId: string, input: CreateInstanceInput)
   const instanceId = crypto.randomUUID();
   const containerName = `obs-instance-${instanceId}`;
 
+  // Under the instance lock from the row insert on, so a DELETE that arrives
+  // mid-create waits and then finds the container by name (SWIRL-448).
+  return withInstanceLock(instanceId, () =>
+    provision(userId, input, instanceId, containerName, node.id, planLimits),
+  );
+}
+
+async function provision(
+  userId: string,
+  input: CreateInstanceInput,
+  instanceId: string,
+  containerName: string,
+  nodeId: string,
+  planLimits: CloudObsPlanLimits,
+): Promise<Instance> {
+  const { subscriptionId, template, obsWsPassword } = input;
+
   await insertInstance({
     id: instanceId,
     user_id: userId,
-    node_id: node.id,
+    node_id: nodeId,
     container_id: null,
     container_name: containerName,
     resolution: planLimits.resolution,
@@ -171,13 +189,20 @@ export async function createInstance(userId: string, input: CreateInstanceInput)
     return updated;
   } catch (err) {
     log("error", "instance create failed", { instanceId, error: (err as Error).message });
-    await updateInstance(instanceId, { status: "error" });
-    broadcastLifecycle(instanceId, "error");
+    // Container first: the row may already be gone (deleted mid-create), and
+    // a failing status write must not leave a container running with the key.
     if (containerId) {
       await removeContainer(containerId).catch((e) =>
         debug("docker", `cleanup of orphaned container ${containerId} failed: ${(e as Error).message}`),
       );
     }
+    await updateInstance(instanceId, { status: "error" }).catch((e) =>
+      log("warn", "failed to mark instance error after create failure", {
+        instanceId,
+        error: (e as Error).message,
+      })
+    );
+    broadcastLifecycle(instanceId, "error");
     throw new InstanceProvisionError((err as Error).message, { cause: err });
   }
 }
