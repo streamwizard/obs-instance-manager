@@ -9,8 +9,9 @@
 // Every mutation runs under withInstanceLock so an upload/rename/delete can
 // never interleave with a stop's final push + removeLocalConfig, which would
 // otherwise write into (or read from) a half-deleted tree.
-import { chown, lstat, mkdir, readdir, rename, rm } from "node:fs/promises";
-import { dirname, join } from "node:path";
+import { constants as C } from "node:fs";
+import { lstat, open, readdir, rename, unlink, type FileHandle } from "node:fs/promises";
+import { Readable } from "node:stream";
 import { deleteObsMediaFile, localMediaDir, moveObsMediaFile, pushObsMediaFile } from "@/services/storage/obs-config";
 import { updateInstance } from "@/clients/streamwizard-api/instances";
 import { withInstanceLock } from "@/utils/instance-lock";
@@ -23,7 +24,7 @@ import {
 } from "@/utils/media-types";
 import { debug, log } from "@/utils/logger";
 import { MediaError } from "@/services/storage/media-error";
-import { resolveSafe, toRel } from "@/services/storage/media-paths";
+import { at, lexicalClean, openParent, openRoot, openSubdir, testHooks } from "@/services/storage/media-paths";
 
 // OBS runs as uid/gid 1000 inside the container (obs-cloud-container Dockerfile).
 // The manager process runs as root, so files it writes land root-owned; chown
@@ -45,31 +46,35 @@ export interface MediaListing {
 }
 
 
-// Recursively walks the media dir, returning real files only (lstat guards
-// against a symlink planted by the container pointing at host files).
-async function walk(base: string, dir: string, out: MediaFile[]): Promise<void> {
-  let entries;
-  try {
-    entries = await readdir(dir, { withFileTypes: true });
-  } catch {
-    return; // dir doesn't exist yet
-  }
-  for (const entry of entries) {
-    const full = join(dir, entry.name);
+// Recursively walks the media dir by handle (see media-paths.ts), returning
+// real files only: symlinks are skipped and a dir swapped for one is refused.
+async function walk(dir: FileHandle, prefix: string, out: MediaFile[]): Promise<void> {
+  for (const entry of await readdir(at(dir, ""), { withFileTypes: true })) {
+    const rel = prefix + entry.name;
     if (entry.isDirectory()) {
-      await walk(base, full, out);
-    } else if (entry.isFile()) {
-      const st = await lstat(full);
-      if (st.isFile()) {
-        out.push({ path: toRel(base, full), size: st.size, modified: st.mtime.toISOString() });
+      const sub = await openSubdir(dir, entry.name).catch(() => null);
+      if (!sub) continue;
+      try {
+        await testHooks.afterOpenDir?.(rel);
+        await walk(sub, `${rel}/`, out);
+      } finally {
+        await sub.close();
       }
+    } else if (entry.isFile()) {
+      const st = await lstat(at(dir, entry.name)).catch(() => null);
+      if (st?.isFile()) out.push({ path: rel, size: st.size, modified: st.mtime.toISOString() });
     }
   }
 }
 
 async function listFiles(base: string): Promise<MediaFile[]> {
   const files: MediaFile[] = [];
-  await walk(base, base, files);
+  const root = await openRoot(base);
+  try {
+    await walk(root, "", files);
+  } finally {
+    await root.close();
+  }
   return files;
 }
 
@@ -114,11 +119,12 @@ export async function uploadFile(
 
   return withInstanceLock(instance.id, async () => {
     const base = localMediaDir(instance.id);
-    const abs = await resolveSafe(base, relPath);
+    // Lexical check first, so a bad path never creates any dirs.
+    const rel = lexicalClean(relPath);
 
     const existing = await listFiles(base);
     const usedExcludingTarget = existing
-      .filter((f) => f.path !== toRel(base, abs))
+      .filter((f) => f.path !== rel)
       .reduce((sum, f) => sum + f.size, 0);
     const quota = quotaBytes(instance);
 
@@ -131,16 +137,12 @@ export async function uploadFile(
       }
     }
 
-    // Write to a random temp file in the destination's parent, then rename it
-    // into place. rename() replaces whatever is at `abs` (including a symlink
-    // the container may have raced onto it) rather than following it, and the
-    // temp name is unguessable so it can't be pre-planted. resolveSafe already
-    // verified the parent chain is symlink-free.
-    const parent = dirname(abs);
-    await mkdir(parent, { recursive: true });
-    const tmp = join(parent, `.upload-${crypto.randomUUID()}.tmp`);
-
-    const sink = Bun.file(tmp).writer();
+    // Write to a random temp file (O_EXCL) in the verified parent, then rename
+    // it into place. rename() replaces whatever is at the target (including a
+    // symlink the container may have raced onto it) rather than following it.
+    const target = (await openParent(base, rel, true))!;
+    const tmp = at(target.dir, `.upload-${crypto.randomUUID()}.tmp`);
+    let sink: FileHandle | null = null;
     let written = 0;
     let sniffed = false;
     const headChunks: Uint8Array[] = [];
@@ -166,6 +168,7 @@ export async function uploadFile(
     };
 
     try {
+      sink = await open(tmp, "wx");
       const reader = body.getReader();
       while (true) {
         const { done, value } = await reader.read();
@@ -182,29 +185,28 @@ export async function uploadFile(
           headLen += value.byteLength;
           if (headLen >= MEDIA_SNIFF_BYTES) verifyHead();
         }
-        sink.write(value);
+        await sink.write(value);
       }
       // Stream ended before MEDIA_SNIFF_BYTES (a tiny file) -- verify what we got.
       if (!sniffed) verifyHead();
-      await sink.end();
-      await rename(tmp, abs);
+      await sink.chown(OBS_UID, OBS_GID).catch((e) =>
+        debug("media", `chown failed for ${rel}: ${(e as Error).message}`),
+      );
+      await sink.close();
+      await rename(tmp, at(target.dir, target.name));
     } catch (err) {
-      try {
-        await sink.end();
-      } catch {}
-      await rm(tmp, { force: true }).catch(() => {});
+      await sink?.close().catch(() => {});
+      await unlink(tmp).catch(() => {});
       throw err;
+    } finally {
+      await target.dir.close();
     }
 
-    await chown(abs, OBS_UID, OBS_GID).catch((e) =>
-      debug("media", `chown failed for ${abs}: ${(e as Error).message}`),
-    );
-
-    await pushObsMediaFile(instance.user_id, instance.id, toRel(base, abs)).catch((e) =>
+    await pushObsMediaFile(instance.user_id, instance.id, rel).catch((e) =>
       log("warn", "media push to S3 failed after upload", { instanceId: instance.id, error: (e as Error).message }),
     );
 
-    log("info", "media file uploaded", { instanceId: instance.id, path: toRel(base, abs), bytes: written });
+    log("info", "media file uploaded", { instanceId: instance.id, path: rel, bytes: written });
     return getListing(instance);
   });
 }
@@ -226,23 +228,29 @@ export async function renameFile(
     }
 
     const base = localMediaDir(instance.id);
-    const fromAbs = await resolveSafe(base, fromPath);
-    const toAbs = await resolveSafe(base, toPath);
+    const toRel = lexicalClean(toPath);
+    const from = await openParent(base, fromPath);
+    if (!from) throw new MediaError("File not found", 404);
+    let to: Awaited<ReturnType<typeof openParent>> = null;
+    try {
+      const src = await lstat(at(from.dir, from.name)).catch(() => null);
+      if (!src || !src.isFile()) throw new MediaError("File not found", 404);
 
-    const src = await lstat(fromAbs).catch(() => null);
-    if (!src || !src.isFile()) throw new MediaError("File not found", 404);
-    // lstat (not stat) so a symlink squatting on the target name is treated as
-    // "exists" and rejected rather than followed.
-    if (await lstat(toAbs).then(() => true).catch(() => false)) {
-      throw new MediaError("A file with that name already exists", 409);
+      to = await openParent(base, toRel, true);
+      // lstat (not stat) so a symlink squatting on the target name is treated
+      // as "exists" and rejected rather than followed.
+      if (await lstat(at(to!.dir, to!.name)).then(() => true).catch(() => false)) {
+        throw new MediaError("A file with that name already exists", 409);
+      }
+      await rename(at(from.dir, from.name), at(to!.dir, to!.name));
+    } finally {
+      await from.dir.close();
+      await to?.dir.close();
     }
-
-    await mkdir(dirname(toAbs), { recursive: true });
-    await rename(fromAbs, toAbs);
 
     // Move the S3 key too, so a restart's pull doesn't resurrect the
     // pre-rename file.
-    await moveObsMediaFile(instance.user_id, instance.id, toRel(base, fromAbs), toRel(base, toAbs)).catch((e) =>
+    await moveObsMediaFile(instance.user_id, instance.id, from.rel, toRel).catch((e) =>
       log("warn", "S3 media move failed after rename", { instanceId: instance.id, error: (e as Error).message }),
     );
 
@@ -256,16 +264,18 @@ export async function deleteFile(
   relPath: string,
 ): Promise<MediaListing> {
   return withInstanceLock(instance.id, async () => {
-    const base = localMediaDir(instance.id);
-    const abs = await resolveSafe(base, relPath);
-
-    const st = await lstat(abs).catch(() => null);
-    if (!st || !st.isFile()) throw new MediaError("File not found", 404);
-
-    const rel = toRel(base, abs);
-    // resolveSafe guaranteed no symlink component, and lstat above confirmed the
-    // target is a real file, so this rm cannot traverse a symlink out of base.
-    await rm(abs, { force: true });
+    const target = await openParent(localMediaDir(instance.id), relPath);
+    if (!target) throw new MediaError("File not found", 404);
+    const { rel } = target;
+    try {
+      const st = await lstat(at(target.dir, target.name)).catch(() => null);
+      if (!st || !st.isFile()) throw new MediaError("File not found", 404);
+      // unlink under the verified parent handle: never follows a symlink, even
+      // one raced onto the name after the lstat (it would remove the link).
+      await unlink(at(target.dir, target.name));
+    } finally {
+      await target.dir.close();
+    }
 
     // Delete the S3 key now rather than waiting for the next full push, so a
     // crash before then can't restore the file on the next start.
@@ -278,15 +288,27 @@ export async function deleteFile(
   });
 }
 
-// Resolves a single media file's absolute path for download/streaming back to
-// the browser. Throws MediaError(404) if it isn't a real file.
+// Opens a single media file for download/streaming back to the browser.
+// Throws MediaError(404) if it isn't a real file. The stream reads from the
+// opened handle and closes it when done or cancelled.
 export async function resolveDownload(
   instanceId: string,
   relPath: string,
-): Promise<{ abs: string; name: string; size: number }> {
-  const base = localMediaDir(instanceId);
-  const abs = await resolveSafe(base, relPath);
-  const st = await lstat(abs).catch(() => null);
-  if (!st || !st.isFile()) throw new MediaError("File not found", 404);
-  return { abs, name: abs.slice(abs.lastIndexOf("/") + 1), size: st.size };
+): Promise<{ body: ReadableStream<Uint8Array>; name: string; size: number }> {
+  const target = await openParent(localMediaDir(instanceId), relPath);
+  if (!target) throw new MediaError("File not found", 404);
+  let file: FileHandle | null = null;
+  try {
+    // O_NONBLOCK so a FIFO planted by the container can't hang the open.
+    file = await open(at(target.dir, target.name), C.O_RDONLY | C.O_NOFOLLOW | C.O_NONBLOCK).catch(() => null);
+    const st = await file?.stat();
+    if (!file || !st?.isFile()) throw new MediaError("File not found", 404);
+    const body = Readable.toWeb(file.createReadStream()) as ReadableStream<Uint8Array>;
+    return { body, name: target.name, size: st.size };
+  } catch (e) {
+    await file?.close().catch(() => {});
+    throw e;
+  } finally {
+    await target.dir.close();
+  }
 }

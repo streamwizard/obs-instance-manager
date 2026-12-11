@@ -1,24 +1,25 @@
-import { lstat, mkdir, realpath } from "node:fs/promises";
-import { join, relative, sep } from "node:path";
+import { constants as C } from "node:fs";
+import { lstat, mkdir, open, realpath, type FileHandle } from "node:fs/promises";
 import { MediaError } from "@/services/storage/media-error";
 
 // SECURITY: the media dir is a bind mount the OBS container writes to, so the
-// (semi-trusted) container can plant symlinks inside it. The manager runs as
-// root, so a lexical-only path check lets an intermediate symlink (e.g.
-// media/x -> /) redirect a write/delete/read outside the media root -- a
-// container escape / cross-instance / host-overwrite. So resolution is NOT
-// purely lexical:
-//   1. Lexically reject absolute paths, "..", ".", empty segments, null bytes.
-//   2. Anchor at realpath(base) -- the mount root itself is root-owned and not
-//      container-replaceable.
-//   3. Walk every path component and reject if any existing component is a
-//      symlink (intermediate or final). Writers additionally use temp-file +
-//      rename (see uploadFile) so a symlink raced onto the destination is
-//      replaced, never followed.
-// Residual TOCTOU (container swaps a verified dir for a symlink between check
-// and open) is extremely narrow given the per-instance single-writer lock and
-// the temp+rename write path; fully closing it would need openat2(RESOLVE_-
-// BENEATH), which Bun does not expose.
+// (semi-trusted) container can plant symlinks inside it and swap a directory
+// for a symlink at any moment. The manager runs as root, so anything that
+// re-resolves a path by name after checking it (TOCTOU) can be redirected to
+// another instance's dir or the host. So nothing is resolved by name:
+//   1. Lexically reject absolute paths, "..", ".", empty segments, control chars.
+//   2. Open realpath(base) as a directory handle -- the mount root itself is
+//      root-owned and not container-replaceable.
+//   3. Walk each component from the parent's handle with O_DIRECTORY|O_NOFOLLOW
+//      via /proc/self/fd/<fd>/<name> (openat emulation: Bun has no openat), so
+//      a symlink anywhere is refused, never followed.
+//   4. The final op (open/lstat/rename/unlink/mkdir) names exactly one
+//      component under a held, verified parent handle (see `at`).
+// A held dir handle cannot leave this instance's media tree: the container can
+// rename dirs only within its bind mount (cross-mount rename is EXDEV), so a
+// swap after the check moves the dir we hold, not where our next op lands.
+const DIR_FLAGS = C.O_RDONLY | C.O_DIRECTORY | C.O_NOFOLLOW;
+
 export function lexicalClean(relPath: string): string {
   // Reject control chars (incl. NUL, CR, LF) up front: they have no place in a
   // filename and would otherwise ride through to headers (Content-Disposition)
@@ -34,29 +35,67 @@ export function lexicalClean(relPath: string): string {
   return cleaned;
 }
 
-// Resolves relPath under base, guaranteeing no symlink is traversed. `base` is
-// created first so realpath() succeeds and anchors us at the real mount root.
-export async function resolveSafe(base: string, relPath: string): Promise<string> {
-  const cleaned = lexicalClean(relPath);
-  await mkdir(base, { recursive: true });
-  const realBase = await realpath(base);
-
-  let cur = realBase;
-  const parts = cleaned.split("/");
-  for (let i = 0; i < parts.length; i++) {
-    cur = join(cur, parts[i]!);
-    const st = await lstat(cur).catch(() => null);
-    if (st?.isSymbolicLink()) {
-      throw new MediaError("Symlinked paths are not allowed", 400);
-    }
-    // Intermediate components that exist must be real directories.
-    if (i < parts.length - 1 && st && !st.isDirectory()) {
-      throw new MediaError("Invalid file path", 400);
-    }
-  }
-  return cur;
+// Path of one entry directly under a held dir handle. Only the last component
+// is looked up by name; the dir itself is the handle's inode.
+export function at(dir: FileHandle, name: string): string {
+  return `/proc/self/fd/${dir.fd}/${name}`;
 }
 
-export function toRel(base: string, abs: string): string {
-  return relative(base, abs).split(sep).join("/");
+// Test seam: runs after each directory handle is opened, so a test can swap the
+// dir for a symlink in the window between check and use.
+export const testHooks: { afterOpenDir?: (rel: string) => void | Promise<void> } = {};
+
+export async function openRoot(base: string): Promise<FileHandle> {
+  await mkdir(base, { recursive: true });
+  return open(await realpath(base), DIR_FLAGS);
+}
+
+// Opens `name` under `dir` as a directory, refusing symlinks. Returns null if it
+// does not exist (and `create` is false).
+export async function openSubdir(dir: FileHandle, name: string, create = false): Promise<FileHandle | null> {
+  if (create) await mkdir(at(dir, name)).catch((e) => { if (e.code !== "EEXIST") throw e; });
+  try {
+    return await open(at(dir, name), DIR_FLAGS);
+  } catch (e) {
+    const code = (e as NodeJS.ErrnoException).code;
+    if (code === "ENOENT") return null;
+    if (code === "ELOOP" || code === "ENOTDIR") {
+      const st = await lstat(at(dir, name)).catch(() => null);
+      throw new MediaError(st?.isSymbolicLink() ? "Symlinked paths are not allowed" : "Invalid file path", 400);
+    }
+    throw e;
+  }
+}
+
+export interface MediaTarget {
+  dir: FileHandle; // verified parent directory of the target; caller closes
+  name: string; // final component
+  rel: string; // cleaned path relative to the media root
+}
+
+// Validates relPath and walks its parent dirs by handle. Returns null when a
+// parent is missing and `create` is false. With `create`, missing dirs are made
+// one component at a time under the verified parent.
+export async function openParent(base: string, relPath: string, create = false): Promise<MediaTarget | null> {
+  const rel = lexicalClean(relPath);
+  const parts = rel.split("/");
+  const name = parts.pop()!;
+  let dir = await openRoot(base);
+  try {
+    for (let i = 0; i < parts.length; i++) {
+      const next = await openSubdir(dir, parts[i]!, create);
+      await dir.close();
+      dir = next as FileHandle;
+      if (!next) return null;
+      await testHooks.afterOpenDir?.(parts.slice(0, i + 1).join("/"));
+    }
+    // The final name must not be a symlink either (matches the old behaviour).
+    if ((await lstat(at(dir, name)).catch(() => null))?.isSymbolicLink()) {
+      throw new MediaError("Symlinked paths are not allowed", 400);
+    }
+    return { dir, name, rel };
+  } catch (e) {
+    await dir?.close().catch(() => {});
+    throw e;
+  }
 }

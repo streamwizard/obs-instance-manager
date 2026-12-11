@@ -68,10 +68,10 @@ files.get("/:id/files/download", async (c) => {
   if (!path) return c.json({ error: "Missing path" }, 400);
 
   try {
-    const { abs, name, size } = await resolveDownload(loaded.instance.id, path);
+    const { body, name, size } = await resolveDownload(loaded.instance.id, path);
     // Defence in depth: names are already control-char-free (lexicalClean), but
     // build the header safely anyway.
-    return new Response(Bun.file(abs).stream(), {
+    return new Response(body, {
       headers: {
         "Content-Type": "application/octet-stream",
         "Content-Length": String(size),
