@@ -1,5 +1,5 @@
 import { afterAll, beforeEach, describe, expect, mock, test } from "bun:test";
-import { lstat, mkdtemp, mkdir, rm, utimes } from "node:fs/promises";
+import { lstat, mkdtemp, mkdir, rename, rm, symlink, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 
@@ -62,6 +62,9 @@ const {
   deleteObsMediaFile,
   removeLocalConfig,
 } = await import("./obs-config");
+const { scanSection, syncSection } = await import("./obs-config/sync");
+const { SyncBudget } = await import("./obs-config/quota");
+const { openRoot, openFile } = await import("@/services/storage/media-paths");
 
 const USER = "user-1";
 const ID = "inst-1";
@@ -283,4 +286,92 @@ describe("single media files", () => {
     expect(ops.put).toEqual([]);
     expect(ops.deleted).toEqual([]);
   });
+});
+
+// The container (uid 1000) writes the media and config dirs and can swap a
+// name for a symlink to a host file between root's check and root's read.
+// S3 must only ever get the regular file, never the link's target (SWIRL-461).
+describe("final-component symlink swap (SWIRL-461)", () => {
+  const SECRET = join(CONFIG_BASE, "host-secret.txt");
+  const secretBytes = "HOST SECRET";
+  beforeEach(() => writeFile(SECRET, secretBytes));
+
+  const swapForLink = async (path: string) => {
+    await rename(path, `${path}.orig`);
+    await symlink(SECRET, path);
+  };
+  const neverHoldsSecret = () => {
+    for (const [key, data] of bucket) expect(new TextDecoder().decode(data), key).not.toContain(secretBytes);
+  };
+
+  test("single push and move upload the opened file even if the name becomes a symlink", async () => {
+    await pullObsConfig(USER, ID, null);
+    await writeLocal(join(mediaDir, "c.mp4"), "ccc");
+    await writeLocal(join(mediaDir, "m.mp4"), "mmm");
+    const root = await openRoot(mediaDir);
+    const c = await openFile(root, "c.mp4");
+    const m = await openFile(root, "m.mp4");
+    await root.close();
+    try {
+      await swapForLink(join(mediaDir, "c.mp4"));
+      await swapForLink(join(mediaDir, "m.mp4"));
+      await pushObsMediaFile(USER, ID, "c.mp4", { path: `/proc/self/fd/${c!.file.fd}`, st: c!.st });
+      // Old key not in S3, so the move falls back to an upload from the source.
+      await moveObsMediaFile(USER, ID, "gone.mp4", "m.mp4", { path: `/proc/self/fd/${m!.file.fd}`, st: m!.st });
+    } finally {
+      await c?.file.close();
+      await m?.file.close();
+    }
+    expect(text(`${MEDIA}c.mp4`)).toBe("ccc");
+    expect(text(`${MEDIA}m.mp4`)).toBe("mmm");
+    neverHoldsSecret();
+  });
+
+  test("a symlink planted at open time is never followed", async () => {
+    await writeLocal(join(mediaDir, "l.mp4"), "x");
+    const root = await openRoot(mediaDir);
+    try {
+      await rm(join(mediaDir, "l.mp4"));
+      await symlink(SECRET, join(mediaDir, "l.mp4"));
+      expect(await openFile(root, "l.mp4")).toBeNull();
+    } finally {
+      await root.close();
+    }
+  });
+
+  for (const section of ["media", "config"] as const) {
+    for (const kind of ["symlink", "FIFO"] as const) {
+      test(`full ${section} push skips a scanned file swapped for a ${kind}`, async () => {
+        const base = section === "media" ? mediaDir : cfgDir;
+        const prefix = section === "media" ? MEDIA : OVERLAY;
+        await writeLocal(join(base, "keep.json"), "kept");
+        // Longer than the secret: the upload sends only the scanned size.
+        await writeLocal(join(base, "swap.json"), "real file, longer than the secret");
+        const opts = {
+          localBase: base,
+          prefix,
+          entries: {},
+          filter: () => true,
+          hashContent: section === "config",
+          deletes: false,
+          capped: section === "config",
+        };
+        const wanted = await scanSection(opts);
+        expect(wanted?.map((f) => f.rel).sort()).toEqual(["keep.json", "swap.json"]);
+
+        if (kind === "symlink") {
+          await swapForLink(join(base, "swap.json"));
+        } else {
+          await rm(join(base, "swap.json"));
+          expect(Bun.spawnSync(["mkfifo", join(base, "swap.json")]).exitCode).toBe(0);
+        }
+
+        const stats = await syncSection(opts, wanted, new SyncBudget(Number.MAX_SAFE_INTEGER));
+        neverHoldsSecret();
+        expect(ops.put).toEqual([`${prefix}keep.json`]);
+        expect(stats).toMatchObject({ uploaded: 1, failed: 0 });
+        expect(Object.keys(opts.entries)).toEqual(["keep.json"]);
+      });
+    }
+  }
 });
