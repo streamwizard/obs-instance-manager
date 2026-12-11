@@ -28,7 +28,7 @@ const s3Text = (rel: string) => new TextDecoder().decode(s3.get(`obs-media/u/a/$
 mock.module("@/clients/streamwizard-api/instances", () => ({ updateInstance: async () => {} }));
 
 const { deleteFile, getListing, renameFile, resolveDownload, uploadFile } = await import("@/services/storage/media");
-const { testHooks } = await import("@/services/storage/media-paths");
+const { lexicalClean, testHooks } = await import("@/services/storage/media-paths");
 
 const A = { id: "a", user_id: "u", storage_quota_mb: 10 };
 const B_FILE = "B-SECRET";
@@ -172,5 +172,10 @@ describe("download and listing edge cases", () => {
     await mkdir(deep, { recursive: true });
     await writeFile(join(deep, "x.png"), "x");
     expect((await getListing(A)).files.map((f) => f.path)).toEqual(["sub/f.png"]);
+  });
+
+  test("the API refuses paths deeper than the listing counts", () => {
+    expect(() => lexicalClean([...Array(33).fill("d"), "x.png"].join("/"))).toThrow("Invalid file path");
+    expect(lexicalClean([...Array(32).fill("d"), "x.png"].join("/"))).toContain("x.png");
   });
 });

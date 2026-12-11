@@ -24,7 +24,7 @@ import {
 } from "@/utils/media-types";
 import { debug, log } from "@/utils/logger";
 import { MediaError } from "@/services/storage/media-error";
-import { at, lexicalClean, openFile, openParent, openRoot, openSubdir, testHooks } from "@/services/storage/media-paths";
+import { MAX_DEPTH, at, lexicalClean, openFile, openParent, openRoot, openSubdir, testHooks } from "@/services/storage/media-paths";
 
 // OBS runs as uid/gid 1000 inside the container (obs-cloud-container Dockerfile).
 // The manager process runs as root, so files it writes land root-owned; chown
@@ -51,8 +51,6 @@ export interface MediaListing {
 // Only "not there / not a dir" is skipped; other errors (EMFILE...) propagate
 // so a failed walk never under-reports used bytes. Dirs deeper than MAX_DEPTH
 // (container-made; uploads never nest that deep) are not walked.
-const MAX_DEPTH = 32;
-
 async function walk(dir: FileHandle, prefix: string, out: MediaFile[], depth = 0): Promise<void> {
   for (const entry of await readdir(at(dir, ""), { withFileTypes: true })) {
     const rel = prefix + entry.name;

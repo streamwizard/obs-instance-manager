@@ -20,6 +20,10 @@ import { MediaError } from "@/services/storage/media-error";
 // swap after the check moves the dir we hold, not where our next op lands.
 const DIR_FLAGS = C.O_RDONLY | C.O_DIRECTORY | C.O_NOFOLLOW;
 
+// Max dir levels in a media path. The listing walks no deeper, so the API
+// refuses deeper paths: a file it cannot count would bypass the quota.
+export const MAX_DEPTH = 32;
+
 export function lexicalClean(relPath: string): string {
   // Reject control chars (incl. NUL, CR, LF) up front: they have no place in a
   // filename and would otherwise ride through to headers (Content-Disposition)
@@ -29,7 +33,7 @@ export function lexicalClean(relPath: string): string {
   }
   const cleaned = relPath.replace(/\\/g, "/").replace(/^\/+/, "");
   const parts = cleaned.split("/");
-  if (parts.some((p) => p === "" || p === "." || p === "..")) {
+  if (parts.some((p) => p === "" || p === "." || p === "..") || parts.length > MAX_DEPTH + 1) {
     throw new MediaError("Invalid file path", 400);
   }
   return cleaned;
