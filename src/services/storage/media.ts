@@ -10,7 +10,7 @@
 // withInstanceLock so an upload/rename/delete can never interleave with a
 // stop's final push + removeLocalConfig, which would otherwise write into (or
 // read from) a half-deleted tree.
-import { lstat, open, readdir, rename, unlink, type FileHandle } from "node:fs/promises";
+import { lstat, open, rename, unlink, type FileHandle } from "node:fs/promises";
 import { basename } from "node:path";
 import {
   deleteObsMediaFile,
@@ -33,7 +33,7 @@ import {
 } from "@/utils/media-types";
 import { debug, log } from "@/utils/logger";
 import { MediaError } from "@/services/storage/media-error";
-import { MAX_DEPTH, at, lexicalClean, handleStream, openFile, openParent, openRoot, openSubdir, testHooks } from "@/services/storage/media-paths";
+import { at, lexicalClean, handleStream, openFile, openParent, walkTree } from "@/services/storage/media-paths";
 import { registerUpload, unregisterUpload } from "@/services/storage/upload-cancel";
 
 // OBS runs as uid/gid 1000 inside the container (obs-cloud-container Dockerfile).
@@ -56,46 +56,8 @@ export interface MediaListing {
 }
 
 
-// Recursively walks the media dir by handle (see media-paths.ts), returning
-// real files only: symlinks are skipped and a dir swapped for one is refused.
-// Only "not there / not a dir" is skipped; other errors (EMFILE...) propagate
-// so a failed walk never under-reports used bytes. Dirs deeper than MAX_DEPTH
-// (container-made; uploads never nest that deep) are not walked.
-async function walk(dir: FileHandle, prefix: string, out: MediaFile[], depth = 0): Promise<void> {
-  for (const entry of await readdir(at(dir, ""), { withFileTypes: true })) {
-    const rel = prefix + entry.name;
-    if (entry.isDirectory()) {
-      if (depth >= MAX_DEPTH) continue;
-      const sub = await openSubdir(dir, entry.name).catch((e) => {
-        if (e instanceof MediaError) return null; // symlink or not a dir
-        throw e;
-      });
-      if (!sub) continue;
-      try {
-        await testHooks.afterOpenDir?.(rel);
-        await walk(sub, `${rel}/`, out, depth + 1);
-      } finally {
-        await sub.close();
-      }
-    } else if (entry.isFile()) {
-      const st = await lstat(at(dir, entry.name)).catch((e) => {
-        if (e.code === "ENOENT") return null;
-        throw e;
-      });
-      if (st?.isFile()) out.push({ path: rel, size: st.size, modified: st.mtime.toISOString() });
-    }
-  }
-}
-
 async function listFiles(base: string): Promise<MediaFile[]> {
-  const files: MediaFile[] = [];
-  const root = await openRoot(base);
-  try {
-    await walk(root, "", files);
-  } finally {
-    await root.close();
-  }
-  return files;
+  return (await walkTree(base)).map((f) => ({ path: f.rel, size: f.size, modified: new Date(f.mtimeMs).toISOString() }));
 }
 
 // The quota covers the synced OBS config too (obs-config/quota.ts), which the

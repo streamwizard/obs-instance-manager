@@ -1,5 +1,5 @@
 import { constants as C, type Stats } from "node:fs";
-import { lstat, mkdir, open, realpath, type FileHandle } from "node:fs/promises";
+import { lstat, mkdir, open, readdir, realpath, type FileHandle } from "node:fs/promises";
 import { MediaError } from "@/services/storage/media-error";
 
 // SECURITY: the media dir is a bind mount the OBS container writes to, so the
@@ -104,6 +104,54 @@ export async function openParent(base: string, relPath: string, create = false):
   } catch (e) {
     await dir?.close().catch(() => {});
     throw e;
+  }
+}
+
+export interface TreeFile {
+  rel: string; // "/"-separated, relative to the walked base
+  size: number;
+  mtimeMs: number;
+}
+
+// Recursively walks `base` by handle, returning real files only: symlinks are
+// skipped and a dir swapped for one is refused. Only "not there / not a dir" is
+// skipped; other errors (EMFILE...) propagate so a failed walk never
+// under-reports. Dirs deeper than MAX_DEPTH (container-made; uploads never nest
+// that deep) are not walked. Used by the media listing and the S3 sync.
+export async function walkTree(base: string): Promise<TreeFile[]> {
+  const out: TreeFile[] = [];
+  const root = await openRoot(base);
+  try {
+    await walk(root, "", out, 0);
+  } finally {
+    await root.close();
+  }
+  return out;
+}
+
+async function walk(dir: FileHandle, prefix: string, out: TreeFile[], depth: number): Promise<void> {
+  for (const entry of await readdir(at(dir, ""), { withFileTypes: true })) {
+    const rel = prefix + entry.name;
+    if (entry.isDirectory()) {
+      if (depth >= MAX_DEPTH) continue;
+      const sub = await openSubdir(dir, entry.name).catch((e) => {
+        if (e instanceof MediaError) return null; // symlink or not a dir
+        throw e;
+      });
+      if (!sub) continue;
+      try {
+        await testHooks.afterOpenDir?.(rel);
+        await walk(sub, `${rel}/`, out, depth + 1);
+      } finally {
+        await sub.close();
+      }
+    } else if (entry.isFile()) {
+      const st = await lstat(at(dir, entry.name)).catch((e) => {
+        if (e.code === "ENOENT") return null;
+        throw e;
+      });
+      if (st?.isFile()) out.push({ rel, size: st.size, mtimeMs: st.mtimeMs });
+    }
   }
 }
 
