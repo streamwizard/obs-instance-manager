@@ -149,7 +149,7 @@ export async function syncSection(opts: SyncSectionOptions, wanted: LocalFile[] 
     try {
       // OBS rewrites scene JSON on every save even when nothing changed, so a
       // new mtime alone isn't worth an upload -- compare content first.
-      const hash = opts.hashContent ? await hashFile(f.abs) : "";
+      const hash = opts.hashContent ? await hashFile(f.abs, f.size) : "";
       if (prev && hash && prev.hash === hash) {
         entries[f.rel] = { ...prev, size: f.size, mtimeMs: f.mtimeMs };
         stats.skipped++;

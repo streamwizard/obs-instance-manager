@@ -64,8 +64,10 @@ export async function s3OnlyBytes(instanceId: string): Promise<number> {
     .reduce((sum, e) => sum + e.size, 0);
 }
 
-export async function hashFile(path: string): Promise<string> {
+// `size`: hash only the first bytes, the same ones uploadFile sends.
+export async function hashFile(path: string, size?: number): Promise<string> {
   const hasher = new Bun.CryptoHasher("sha256");
-  for await (const chunk of Bun.file(path).stream()) hasher.update(chunk);
+  const file = size === undefined ? Bun.file(path) : Bun.file(path).slice(0, size);
+  for await (const chunk of file.stream()) hasher.update(chunk);
   return hasher.digest("hex");
 }

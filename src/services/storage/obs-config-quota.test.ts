@@ -196,6 +196,20 @@ describe("push quota", () => {
     expect(warnings).toEqual([]);
   });
 
+  test("a config file that grows after the scan is hashed as uploaded, so the next push sends the rest", async () => {
+    await writeLocal(join(cfgDir, "basic/scenes/A.json"), 100);
+    await writeLocal(join(cfgDir, "basic/scenes/B.json"), 100);
+    onPut = async (key) => {
+      if (key.endsWith("A.json")) await writeLocal(join(cfgDir, "basic/scenes/B.json"), 2000);
+    };
+    await pushObsConfig(USER, ID, QUOTA_MB);
+    expect(bucket.get(`${OVERLAY}basic/scenes/B.json`)!.byteLength).toBe(100);
+
+    onPut = null;
+    await pushObsConfig(USER, ID, QUOTA_MB);
+    expect(bucket.get(`${OVERLAY}basic/scenes/B.json`)!.byteLength).toBe(2000);
+  });
+
   test("the file-count cap holds", async () => {
     for (let i = 0; i < 25; i++) await writeLocal(join(mediaDir, `f${String(i).padStart(2, "0")}.png`), 1);
     await pushObsConfig(USER, ID, QUOTA_MB);
