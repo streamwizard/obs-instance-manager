@@ -47,7 +47,11 @@ export async function destroyInstance(instance: Instance): Promise<void> {
     );
 
     // rest-api tells the owner it was deleted (the row is gone after this).
-    await deleteInstance(id);
+    // 404: the row is already gone (e.g. a create's stream-key refusal removed
+    // it while this delete waited for the lock), which is what we want.
+    await deleteInstance(id).catch((err) => {
+      if (err?.response?.status !== 404) throw err;
+    });
     forgetInstanceStorage(id);
   });
 }

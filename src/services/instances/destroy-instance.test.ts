@@ -7,6 +7,7 @@ process.env.REST_API_URL ??= "http://127.0.0.1:1";
 process.env.NODE_API_KEY ??= "test";
 
 let byName: { id: string; running: boolean } | null = null;
+let deleteError: unknown = null;
 const calls = { stop: [] as string[], remove: [] as string[], deleted: [] as string[] };
 
 mock.module("@/clients/docker", () => ({
@@ -23,6 +24,7 @@ mock.module("@/clients/docker", () => ({
 mock.module("@/clients/s3", () => ({ forgetInstanceStorage: () => {} }));
 mock.module("@/clients/streamwizard-api/instances", () => ({
   deleteInstance: async (id: string) => {
+    if (deleteError) throw deleteError;
     calls.deleted.push(id);
   },
 }));
@@ -38,6 +40,7 @@ const instance = { id: ID, user_id: "u1", container_name: `obs-instance-${ID}` }
 
 beforeEach(() => {
   byName = null;
+  deleteError = null;
   calls.stop = [];
   calls.remove = [];
   calls.deleted = [];
@@ -75,4 +78,16 @@ test("still deletes the row when no container exists", async () => {
 
   expect(calls.remove).toEqual([]);
   expect(calls.deleted).toEqual([ID]);
+});
+
+test("a row that is already gone (404) counts as deleted", async () => {
+  deleteError = Object.assign(new Error("not found"), { response: { status: 404 } });
+
+  await destroyInstance({ ...instance, container_id: null });
+});
+
+test("other delete failures still throw", async () => {
+  deleteError = Object.assign(new Error("boom"), { response: { status: 500 } });
+
+  await expect(destroyInstance({ ...instance, container_id: null })).rejects.toThrow("boom");
 });
