@@ -5,7 +5,7 @@ import { mapLimit } from "@/utils/concurrency";
 import { S3_SYNC_CONCURRENCY } from "@/utils/constants";
 import { deleteKeys, downloadToFile, uploadFile } from "@/services/storage/s3-objects";
 import { MediaError } from "@/services/storage/media-error";
-import { openFile, openParent, walkTree, type TreeFile } from "@/services/storage/media-paths";
+import { openFile, openRoot, openSubdir, walkTree, type TreeFile } from "@/services/storage/media-paths";
 import { hashFile, type ManifestEntry } from "./manifest";
 import type { SyncBudget } from "./quota";
 import { pathExists } from "./paths";
@@ -22,6 +22,8 @@ const MAX_KEY_BYTES = 1024;
 // write, and this runs as root on every autosave. So files are listed and read
 // by dir handle (media-paths.ts), never by name: a dir the container swaps for
 // a symlink to another instance's tree is refused, not followed (SWIRL-462).
+// Dirs deeper than MAX_DEPTH (media-paths.ts) are not walked, so not synced;
+// OBS config never nests that deep.
 export type LocalFile = TreeFile;
 
 // Returns null when the dir doesn't exist, so a push after removeLocalConfig
@@ -33,19 +35,32 @@ async function walkFiles(base: string): Promise<LocalFile[] | null> {
   return walkTree(base);
 }
 
-// Reopens a scanned file by handle from the base, since the tree may have
-// changed since the scan. null when it is gone or no longer a regular file
-// under the base (e.g. a parent swapped for a symlink). Caller closes it.
+// Reopens a scanned file by handle from the base, one component at a time,
+// since the tree may have changed since the scan. `rel` holds raw names from
+// readdir (no "/", NUL, "." or ".."), so they are used as-is: openParent's
+// lexicalClean would rewrite "\\" to "/" and refuse control chars. null when
+// it is gone or no longer a regular file under the base (e.g. a parent swapped
+// for a symlink). Caller closes it.
 async function openScanned(base: string, rel: string): Promise<FileHandle | null> {
-  const target = await openParent(base, rel).catch((e) => {
-    if (e instanceof MediaError) return null;
-    throw e;
-  });
-  if (!target) return null;
+  const parts = rel.split("/");
+  const name = parts.pop()!;
+  let dir: FileHandle | null = await openRoot(base);
   try {
-    return (await openFile(target.dir, target.name))?.file ?? null;
+    for (const part of parts) {
+      const prev: FileHandle = dir;
+      try {
+        dir = await openSubdir(prev, part).catch((e) => {
+          if (e instanceof MediaError) return null; // symlink or not a dir
+          throw e;
+        });
+      } finally {
+        await prev.close().catch(() => {});
+      }
+      if (!dir) return null;
+    }
+    return (await openFile(dir, name))?.file ?? null;
   } finally {
-    await target.dir.close().catch(() => {});
+    await dir?.close().catch(() => {});
   }
 }
 
@@ -121,6 +136,9 @@ export async function syncSection(opts: SyncSectionOptions, wanted: LocalFile[] 
   // is charged before the hash shows it needs no upload; template files are
   // KBs, refund it if that ever flags someone.
   const changed: LocalFile[] = [];
+  // Scanned but gone (or no longer a regular file) by upload time: a deleting
+  // push removes its S3 copy instead of keeping it as still present.
+  const vanished = new Set<string>();
   for (const f of [...wanted].sort((a, b) => (a.rel < b.rel ? -1 : 1))) {
     const prev = entries[f.rel];
     if (prev && prev.size === f.size && prev.mtimeMs === f.mtimeMs) {
@@ -142,6 +160,7 @@ export async function syncSection(opts: SyncSectionOptions, wanted: LocalFile[] 
     try {
       file = await openScanned(opts.localBase, f.rel);
       if (!file) {
+        vanished.add(f.rel);
         debug("s3", `skipping ${opts.prefix}${f.rel}: gone or no longer a regular file`);
         return;
       }
@@ -171,7 +190,7 @@ export async function syncSection(opts: SyncSectionOptions, wanted: LocalFile[] 
 
   // Anything tracked that's no longer present (or no longer passes the policy)
   // is removed from S3, so deleted scene collections don't come back.
-  const present = new Set(wanted.map((f) => f.rel));
+  const present = new Set(wanted.map((f) => f.rel).filter((rel) => !vanished.has(rel)));
   const gone = Object.keys(entries).filter((rel) => !present.has(rel));
   const goneKeys: string[] = [];
   for (const rel of gone) {

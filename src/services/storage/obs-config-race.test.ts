@@ -87,13 +87,18 @@ const configOpts = () => ({
 });
 
 describe("config sync vs a container rewriting the tree", () => {
+  // Tests 2 and 3 fail on the old by-name sync; test 1 pins the walk's
+  // behaviour when the swap lands mid-scan.
   test("a dir swapped for a symlink during the scan is neither listed through nor read", async () => {
+    let swapped = false;
     testHooks.afterOpenDir = async (rel) => {
       if (rel !== "plugin_config/p") return;
       testHooks.afterOpenDir = undefined;
       await swap(cfg("a", "plugin_config/p"), cfg("b", "plugin_config/p"));
+      swapped = true;
     };
     const files = await scanSection(configOpts());
+    expect(swapped).toBe(true);
     // The walk holds the dir it opened, so it lists A's files, never B's.
     expect(files!.map((f) => f.rel).sort()).toEqual(["basic/scenes/scene.json", "plugin_config/p/same.json"]);
 
@@ -111,6 +116,18 @@ describe("config sync vs a container rewriting the tree", () => {
     await syncSection(configOpts(), files, new SyncBudget(1e9));
     expectNoLeak();
     expect(puts).toEqual([]);
+  });
+
+  test("raw names are reopened as-is, and a file gone before upload is deleted from S3", async () => {
+    await put(cfg("a", "plugin_config/p/x\\y.json"), "A-FILE");
+    const opts = { ...configOpts(), deletes: true, entries: { "plugin_config/p/gone.json": { size: 1, mtimeMs: 1, hash: "h", source: "overlay" as const } } };
+    await put(cfg("a", "plugin_config/p/gone.json"), "A-FILE");
+    const files = await scanSection(opts);
+    await rm(cfg("a", "plugin_config/p/gone.json"));
+    await syncSection(opts, files, new SyncBudget(1e9));
+    expectNoLeak();
+    expect(puts.map((p) => p.key)).toContain("obs-configs/u/a/plugin_config/p/x\\y.json");
+    expect(opts.entries).not.toHaveProperty(["plugin_config/p/gone.json"]);
   });
 
   test("a full push while the container keeps swapping dirs never leaks", async () => {
