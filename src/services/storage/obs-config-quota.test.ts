@@ -12,6 +12,7 @@ process.env.OBS_CONFIG_BASE = CONFIG_BASE;
 const bucket = new Map<string, Uint8Array>();
 const puts: string[] = [];
 const deleted: string[] = [];
+let onPut: ((key: string) => Promise<void>) | null = null;
 
 const send = async (cmd: { constructor: { name: string }; input: any }) => {
   const input = cmd.input;
@@ -29,6 +30,7 @@ const send = async (cmd: { constructor: { name: string }; input: any }) => {
       return { Body: { transformToWebStream: () => new Response(data).body } };
     }
     case "PutObjectCommand":
+      await onPut?.(input.Key);
       bucket.set(input.Key, new Uint8Array(input.Body));
       puts.push(input.Key);
       return {};
@@ -50,6 +52,8 @@ const realConstants = await import("@/utils/constants");
 mock.module("@/utils/constants", () => ({
   ...realConstants,
   OBS_SYNC_MAX_FILES: 20,
+  // One upload at a time, so a test can change a file between two uploads.
+  S3_SYNC_CONCURRENCY: 1,
   OBS_BROWSER_STORAGE_MAX_BYTES: 3000,
   OBS_PLUGIN_CONFIG_MAX_BYTES: 2000,
 }));
@@ -94,6 +98,7 @@ function reset() {
   deleted.length = 0;
   usage.length = 0;
   warnings.length = 0;
+  onPut = null;
 }
 
 beforeEach(async () => {
@@ -159,6 +164,17 @@ describe("push quota", () => {
     expect(deleted).toEqual([]);
     expect(bucket.get(`${MEDIA}a.mp4`)!.byteLength).toBe(4000);
     expect(usage).toEqual([4000]);
+  });
+
+  test("a file that grows after the scan is uploaded only up to its scanned size", async () => {
+    await writeLocal(join(mediaDir, "a.mp4"), 1000);
+    await writeLocal(join(mediaDir, "b.mp4"), 1000);
+    // a.mp4 goes first; meanwhile the container grows b.mp4 past the quota.
+    onPut = async (key) => {
+      if (key.endsWith("a.mp4")) await writeLocal(join(mediaDir, "b.mp4"), 50_000);
+    };
+    await pushObsConfig(USER, ID, QUOTA_MB);
+    expect(bucket.get(`${MEDIA}b.mp4`)!.byteLength).toBe(1000);
   });
 
   test("the file-count cap holds", async () => {
