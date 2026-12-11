@@ -10,7 +10,7 @@
 // withInstanceLock so an upload/rename/delete can never interleave with a
 // stop's final push + removeLocalConfig, which would otherwise write into (or
 // read from) a half-deleted tree.
-import { chown, lstat, mkdir, readdir, rename, rm } from "node:fs/promises";
+import { constants, lstat, mkdir, open, readdir, rename, rm, type FileHandle } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import { deleteObsMediaFile, localMediaDir, moveObsMediaFile, pushObsMediaFile } from "@/services/storage/obs-config";
 import { getInstanceByIdAdmin, updateInstance } from "@/clients/streamwizard-api/instances";
@@ -161,7 +161,9 @@ export async function uploadFile(
     await mkdir(parent, { recursive: true });
     const tmp = join(parent, `.upload-${crypto.randomUUID()}.tmp`);
 
-    const sink = Bun.file(tmp).writer();
+    // 'wx' (O_CREAT|O_EXCL) never follows or reuses a planted name; the chown
+    // below goes through this descriptor, never by name.
+    const handle = await open(tmp, "wx");
     let written = 0;
     let sniffed = false;
     const headChunks: Uint8Array[] = [];
@@ -206,11 +208,18 @@ export async function uploadFile(
           headLen += value.byteLength;
           if (headLen >= MEDIA_SNIFF_BYTES) verifyHead();
         }
-        sink.write(value);
+        // write() may be partial; loop so no bytes are silently dropped.
+        for (let off = 0; off < value.byteLength; ) {
+          off += (await handle.write(value, off)).bytesWritten;
+        }
       }
       // Stream ended before MEDIA_SNIFF_BYTES (a tiny file) -- verify what we got.
       if (!sniffed) verifyHead();
-      await sink.end();
+      await handle.chown(OBS_UID, OBS_GID).catch((e) =>
+        debug("media", `chown failed for ${abs}: ${(e as Error).message}`),
+      );
+      await handle.close();
+
 
       return await withInstanceLock(instance.id, async () => {
         if (ctl.signal.aborted) throw stopping();
@@ -224,10 +233,6 @@ export async function uploadFile(
         }
         await rename(tmp, abs);
 
-        await chown(abs, OBS_UID, OBS_GID).catch((e) =>
-          debug("media", `chown failed for ${abs}: ${(e as Error).message}`),
-        );
-
         await pushObsMediaFile(instance.user_id, instance.id, targetRel).catch((e) =>
           log("warn", "media push to S3 failed after upload", { instanceId: instance.id, error: (e as Error).message }),
         );
@@ -236,9 +241,7 @@ export async function uploadFile(
         return getListing(instance);
       });
     } catch (err) {
-      try {
-        await sink.end();
-      } catch {}
+      await handle.close().catch(() => {});
       await rm(tmp, { force: true }).catch(() => {});
       throw err;
     }
@@ -316,15 +319,51 @@ export async function deleteFile(
   });
 }
 
-// Resolves a single media file's absolute path for download/streaming back to
-// the browser. Throws MediaError(404) if it isn't a real file.
+// Opens a media file for reading, refusing a symlink at the final component
+// (O_NOFOLLOW) and anything that isn't a regular file. The caller reads from
+// the returned descriptor, so the container can't swap the name afterwards.
+export async function openRegularNoFollow(abs: string): Promise<{ handle: FileHandle; size: number }> {
+  const handle = await open(abs, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK).catch(() => null);
+  if (!handle) throw new MediaError("File not found", 404);
+  const st = await handle.stat().catch(() => null);
+  if (!st || !st.isFile()) {
+    await handle.close().catch(() => {});
+    throw new MediaError("File not found", 404);
+  }
+  return { handle, size: st.size };
+}
+
+// Streams from the descriptor; closes it on EOF, read error and client cancel.
+function handleStream(handle: FileHandle): ReadableStream<Uint8Array> {
+  const close = () => handle.close().catch(() => {});
+  return new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      try {
+        const buf = new Uint8Array(64 * 1024);
+        const { bytesRead } = await handle.read(buf, 0, buf.byteLength, null);
+        if (bytesRead === 0) {
+          await close();
+          controller.close();
+        } else {
+          controller.enqueue(buf.subarray(0, bytesRead));
+        }
+      } catch (err) {
+        await close();
+        controller.error(err);
+      }
+    },
+    cancel: close,
+  });
+}
+
+// Opens a single media file for download/streaming back to the browser.
+// Throws MediaError if it isn't a real file inside the media root.
 export async function resolveDownload(
   instanceId: string,
   relPath: string,
-): Promise<{ abs: string; name: string; size: number }> {
+): Promise<{ stream: ReadableStream<Uint8Array>; name: string; size: number }> {
   const base = localMediaDir(instanceId);
   const abs = await resolveSafe(base, relPath);
-  const st = await lstat(abs).catch(() => null);
-  if (!st || !st.isFile()) throw new MediaError("File not found", 404);
-  return { abs, name: abs.slice(abs.lastIndexOf("/") + 1), size: st.size };
+  const { handle, size } = await openRegularNoFollow(abs);
+  return { stream: handleStream(handle), name: abs.slice(abs.lastIndexOf("/") + 1), size };
 }
