@@ -6,11 +6,12 @@
 // while the instance is running (the caller guards on status); on stop the
 // existing lifecycle pushes to S3 and removes the local dir.
 //
-// Every mutation runs under withInstanceLock so an upload/rename/delete can
-// never interleave with a stop's final push + removeLocalConfig, which would
-// otherwise write into (or read from) a half-deleted tree.
+// Every mutation (for uploads: the commit, not the body read) runs under
+// withInstanceLock so an upload/rename/delete can never interleave with a
+// stop's final push + removeLocalConfig, which would otherwise write into (or
+// read from) a half-deleted tree.
 import { chown, lstat, mkdir, readdir, rename, rm } from "node:fs/promises";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { deleteObsMediaFile, localMediaDir, moveObsMediaFile, pushObsMediaFile } from "@/services/storage/obs-config";
 import { updateInstance } from "@/clients/streamwizard-api/instances";
 import { withInstanceLock } from "@/utils/instance-lock";
@@ -24,6 +25,7 @@ import {
 import { debug, log } from "@/utils/logger";
 import { MediaError } from "@/services/storage/media-error";
 import { resolveSafe, toRel } from "@/services/storage/media-paths";
+import { registerUpload, unregisterUpload } from "@/services/storage/upload-cancel";
 
 // OBS runs as uid/gid 1000 inside the container (obs-cloud-container Dockerfile).
 // The manager process runs as root, so files it writes land root-owned; chown
@@ -96,9 +98,22 @@ export async function getListing(instance: {
   return { files, used_bytes: used, quota_bytes: quotaBytes(instance) };
 }
 
+// Bytes of committed files, leaving out the upload's own target and every
+// in-progress `.upload-*.tmp` (concurrent uploads now stream side by side).
+function committedBytes(files: MediaFile[], targetRel: string): number {
+  return files
+    .filter((f) => f.path !== targetRel && !basename(f.path).startsWith(".upload-"))
+    .reduce((sum, f) => sum + f.size, 0);
+}
+
 // Streams an upload to disk under the media root, enforcing the per-file
 // ceiling and the instance quota as bytes arrive (so an oversized or
 // quota-busting upload is aborted mid-stream, not after buffering it all).
+//
+// The body is read WITHOUT the instance lock: the owner controls how long it
+// stays open, and holding the lock would keep the instance out of the plan
+// sweep and stall stopInstance (SWIRL-452). Only the commit (quota re-check,
+// rename, S3 push) runs under the lock; a stop aborts the read via abortUploads.
 export async function uploadFile(
   instance: { id: string; user_id: string; storage_quota_mb: number },
   relPath: string,
@@ -112,14 +127,14 @@ export async function uploadFile(
     throw new MediaError("Unsupported file type", 400);
   }
 
-  return withInstanceLock(instance.id, async () => {
+  const ctl = registerUpload(instance.id);
+  const stopping = () => new MediaError("Instance is stopping", 409);
+  try {
     const base = localMediaDir(instance.id);
     const abs = await resolveSafe(base, relPath);
+    const targetRel = toRel(base, abs);
 
-    const existing = await listFiles(base);
-    const usedExcludingTarget = existing
-      .filter((f) => f.path !== toRel(base, abs))
-      .reduce((sum, f) => sum + f.size, 0);
+    const usedExcludingTarget = committedBytes(await listFiles(base), targetRel);
     const quota = quotaBytes(instance);
 
     if (declaredSize !== null) {
@@ -130,6 +145,7 @@ export async function uploadFile(
         throw new MediaError("Upload would exceed the storage quota", 413);
       }
     }
+    if (ctl.signal.aborted) throw stopping();
 
     // Write to a random temp file in the destination's parent, then rename it
     // into place. rename() replaces whatever is at `abs` (including a symlink
@@ -167,8 +183,11 @@ export async function uploadFile(
 
     try {
       const reader = body.getReader();
+      // Cancelling settles a read that is stalled on a trickling body.
+      ctl.signal.addEventListener("abort", () => reader.cancel().catch(() => {}), { once: true });
       while (true) {
         const { done, value } = await reader.read();
+        if (ctl.signal.aborted) throw stopping();
         if (done) break;
         written += value.byteLength;
         if (written > OBS_MEDIA_MAX_FILE_BYTES) {
@@ -187,7 +206,26 @@ export async function uploadFile(
       // Stream ended before MEDIA_SNIFF_BYTES (a tiny file) -- verify what we got.
       if (!sniffed) verifyHead();
       await sink.end();
-      await rename(tmp, abs);
+
+      return await withInstanceLock(instance.id, async () => {
+        if (ctl.signal.aborted) throw stopping();
+        // Another upload may have committed while this one streamed.
+        if (committedBytes(await listFiles(base), targetRel) + written > quota) {
+          throw new MediaError("Upload would exceed the storage quota", 413);
+        }
+        await rename(tmp, abs);
+
+        await chown(abs, OBS_UID, OBS_GID).catch((e) =>
+          debug("media", `chown failed for ${abs}: ${(e as Error).message}`),
+        );
+
+        await pushObsMediaFile(instance.user_id, instance.id, targetRel).catch((e) =>
+          log("warn", "media push to S3 failed after upload", { instanceId: instance.id, error: (e as Error).message }),
+        );
+
+        log("info", "media file uploaded", { instanceId: instance.id, path: targetRel, bytes: written });
+        return getListing(instance);
+      });
     } catch (err) {
       try {
         await sink.end();
@@ -195,18 +233,9 @@ export async function uploadFile(
       await rm(tmp, { force: true }).catch(() => {});
       throw err;
     }
-
-    await chown(abs, OBS_UID, OBS_GID).catch((e) =>
-      debug("media", `chown failed for ${abs}: ${(e as Error).message}`),
-    );
-
-    await pushObsMediaFile(instance.user_id, instance.id, toRel(base, abs)).catch((e) =>
-      log("warn", "media push to S3 failed after upload", { instanceId: instance.id, error: (e as Error).message }),
-    );
-
-    log("info", "media file uploaded", { instanceId: instance.id, path: toRel(base, abs), bytes: written });
-    return getListing(instance);
-  });
+  } finally {
+    unregisterUpload(instance.id, ctl);
+  }
 }
 
 // Renames a file within the media root. Returns scene_reference_warning: true
