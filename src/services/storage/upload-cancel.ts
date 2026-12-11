@@ -3,11 +3,11 @@
 // for an owner-controlled body to finish (SWIRL-452).
 const uploads = new Map<string, Set<AbortController>>();
 
-export function registerUpload(instanceId: string): AbortController {
+// Null while another upload for the instance is in flight.
+export function registerUpload(instanceId: string): AbortController | null {
+  if (uploads.get(instanceId)?.size) return null;
   const ctl = new AbortController();
-  const set = uploads.get(instanceId) ?? new Set();
-  set.add(ctl);
-  uploads.set(instanceId, set);
+  uploads.set(instanceId, new Set([ctl]));
   return ctl;
 }
 

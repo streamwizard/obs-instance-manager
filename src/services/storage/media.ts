@@ -13,7 +13,7 @@
 import { chown, lstat, mkdir, readdir, rename, rm } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import { deleteObsMediaFile, localMediaDir, moveObsMediaFile, pushObsMediaFile } from "@/services/storage/obs-config";
-import { updateInstance } from "@/clients/streamwizard-api/instances";
+import { getInstanceByIdAdmin, updateInstance } from "@/clients/streamwizard-api/instances";
 import { withInstanceLock } from "@/utils/instance-lock";
 import { OBS_MEDIA_MAX_FILE_BYTES } from "@/utils/constants";
 import {
@@ -98,11 +98,14 @@ export async function getListing(instance: {
   return { files, used_bytes: used, quota_bytes: quotaBytes(instance) };
 }
 
-// Bytes of committed files, leaving out the upload's own target and every
-// in-progress `.upload-*.tmp` (concurrent uploads now stream side by side).
+// Only uploadFile's own temp name; `.tmp` is not an allowed extension, so an
+// owner can't name a real file like this to slip it past the quota.
+const UPLOAD_TMP = /^\.upload-[0-9a-f-]{36}\.tmp$/;
+
+// Bytes of committed files, leaving out the upload's own target and temp files.
 function committedBytes(files: MediaFile[], targetRel: string): number {
   return files
-    .filter((f) => f.path !== targetRel && !basename(f.path).startsWith(".upload-"))
+    .filter((f) => f.path !== targetRel && !UPLOAD_TMP.test(basename(f.path)))
     .reduce((sum, f) => sum + f.size, 0);
 }
 
@@ -115,7 +118,7 @@ function committedBytes(files: MediaFile[], targetRel: string): number {
 // sweep and stall stopInstance (SWIRL-452). Only the commit (quota re-check,
 // rename, S3 push) runs under the lock; a stop aborts the read via abortUploads.
 export async function uploadFile(
-  instance: { id: string; user_id: string; storage_quota_mb: number },
+  instance: { id: string; user_id: string; storage_quota_mb: number; container_id: string | null },
   relPath: string,
   body: ReadableStream<Uint8Array>,
   declaredSize: number | null,
@@ -127,7 +130,9 @@ export async function uploadFile(
     throw new MediaError("Unsupported file type", 400);
   }
 
+  // One upload per instance, so temp files can't multiply disk use past the quota.
   const ctl = registerUpload(instance.id);
+  if (!ctl) throw new MediaError("Another upload is in progress", 409);
   const stopping = () => new MediaError("Instance is stopping", 409);
   try {
     const base = localMediaDir(instance.id);
@@ -209,6 +214,10 @@ export async function uploadFile(
 
       return await withInstanceLock(instance.id, async () => {
         if (ctl.signal.aborted) throw stopping();
+        // An upload that started after a stop's abortUploads must not land in a
+        // stopped (or since restarted) instance.
+        const fresh = await getInstanceByIdAdmin(instance.id);
+        if (fresh?.status !== "running" || fresh.container_id !== instance.container_id) throw stopping();
         // Another upload may have committed while this one streamed.
         if (committedBytes(await listFiles(base), targetRel) + written > quota) {
           throw new MediaError("Upload would exceed the storage quota", 413);
