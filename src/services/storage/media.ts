@@ -171,7 +171,9 @@ export async function uploadFile(
     // name) in the verified parent, then rename it into place. rename()
     // replaces whatever is at the target (including a symlink the container
     // may have raced onto it) rather than following it.
-    const target = (await openParent(base, rel, true))!;
+    const target = await openParent(base, rel, true);
+    // null only if the container removed a dir between our mkdir and open.
+    if (!target) throw new MediaError("Folder changed during upload, try again", 409);
     const tmp = at(target.dir, `.upload-${crypto.randomUUID()}.tmp`);
     let handle: FileHandle | null = null;
     let written = 0;

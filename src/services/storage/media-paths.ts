@@ -118,7 +118,12 @@ export async function openFile(dir: FileHandle, name: string): Promise<{ file: F
   try {
     if (!(await p.stat()).isFile()) return null;
     const file = await open(`/proc/self/fd/${p.fd}`, C.O_RDONLY | C.O_NOCTTY);
-    return { file, st: await file.stat() };
+    try {
+      return { file, st: await file.stat() };
+    } catch (e) {
+      await file.close().catch(() => {});
+      throw e;
+    }
   } finally {
     await p.close();
   }
