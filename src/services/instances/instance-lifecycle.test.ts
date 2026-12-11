@@ -48,6 +48,7 @@ mock.module("@/clients/docker", () => ({
   clearApiStopping: () => {},
 }));
 mock.module("@/clients/streamwizard-api/instances", () => ({
+  getInstanceByIdAdmin: async () => ({ ...instance, container_id: "c1" }),
   updateInstance: async (_id: string, patch: Record<string, unknown>) => {
     calls.updates.push(patch);
     return { ...instance, ...patch };

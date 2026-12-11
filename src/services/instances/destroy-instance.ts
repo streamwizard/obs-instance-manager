@@ -2,6 +2,7 @@ import { clearApiStopping, findContainerByName, markApiStopping, removeContainer
 import { forgetInstanceStorage } from "@/clients/s3";
 import { deleteInstance } from "@/clients/streamwizard-api/instances";
 import { removeLocalConfig, removeS3Config } from "@/services/storage/obs-config";
+import { abortUploads } from "@/services/storage/upload-cancel";
 import { withInstanceLock } from "@/utils/instance-lock";
 import { debug, log } from "@/utils/logger";
 import type { Instance } from "@/types";
@@ -11,6 +12,7 @@ import type { Instance } from "@/types";
 // best-effort so a half-broken instance can still be deleted.
 export async function destroyInstance(instance: Instance): Promise<void> {
   const id = instance.id;
+  abortUploads(id);
 
   await withInstanceLock(id, async () => {
     // container_id is null after an out-of-band `docker restart` (the die

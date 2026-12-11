@@ -1,8 +1,9 @@
 import { clearApiStopping, markApiStopping, removeContainer, stopContainer } from "@/clients/docker";
-import { updateInstance } from "@/clients/streamwizard-api/instances";
+import { getInstanceByIdAdmin, updateInstance } from "@/clients/streamwizard-api/instances";
 import { broadcastLifecycle } from "@/clients/streamwizard-api/events";
 import { apiRevokePluginToken } from "@/clients/streamwizard-api/plugin-token";
 import { clearStreamKey, persistAndRemoveLocalConfig } from "@/services/storage/obs-config";
+import { abortUploads } from "@/services/storage/upload-cancel";
 import { withInstanceLock } from "@/utils/instance-lock";
 import { debug, log } from "@/utils/logger";
 import type { Instance } from "@/types";
@@ -15,9 +16,15 @@ import type { Instance } from "@/types";
 // treating this as an out-of-band exit and doing its own status write/push.
 export async function stopInstance(instance: Instance): Promise<Instance> {
   const id = instance.id;
+  // An open upload body must not hold the stop back (SWIRL-452).
+  abortUploads(id);
 
   return withInstanceLock(id, async () => {
     const containerId = instance.container_id as string;
+    // A stop queued behind another one (plan sweep vs. a user stop) sees the
+    // row as the first stop left it and must not stop it again.
+    const fresh = await getInstanceByIdAdmin(id);
+    if (fresh?.container_id !== containerId) return fresh ?? instance;
     markApiStopping(containerId);
     // Leading-edge signal: this stop is deliberate. Lets other devices show
     // "Stopping…" instead of reading the imminent socket drop as a blip.
