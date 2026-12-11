@@ -13,10 +13,12 @@ export async function destroyInstance(instance: Instance): Promise<void> {
   const id = instance.id;
 
   await withInstanceLock(id, async () => {
+    // By name first: `instance` is a snapshot from before the lock, so a create
+    // that held the lock may have made the container since (SWIRL-448), and
     // container_id is null after an out-of-band `docker restart` (the die
-    // handler clears it, nothing writes it back), so look the container up by name.
+    // handler clears it, nothing writes it back).
     const containerId =
-      instance.container_id ?? (await findContainerByName(instance.container_name).catch(() => null))?.id;
+      (await findContainerByName(instance.container_name).catch(() => null))?.id ?? instance.container_id;
     if (containerId) {
       markApiStopping(containerId);
       try {
@@ -45,7 +47,11 @@ export async function destroyInstance(instance: Instance): Promise<void> {
     );
 
     // rest-api tells the owner it was deleted (the row is gone after this).
-    await deleteInstance(id);
+    // 404: the row is already gone (e.g. a create's stream-key refusal removed
+    // it while this delete waited for the lock), which is what we want.
+    await deleteInstance(id).catch((err) => {
+      if (err?.response?.status !== 404) throw err;
+    });
     forgetInstanceStorage(id);
   });
 }

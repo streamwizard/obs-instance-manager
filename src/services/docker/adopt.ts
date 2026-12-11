@@ -1,5 +1,5 @@
 import { join } from "node:path";
-import { clearApiStopping, markApiStopping, removeContainer, stopContainer } from "@/clients/docker";
+import { clearApiStopping, getContainerStatus, markApiStopping, removeContainer, stopContainer } from "@/clients/docker";
 import { getInstanceByIdAdmin, updateInstance } from "@/clients/streamwizard-api/instances";
 import { broadcastLifecycle } from "@/clients/streamwizard-api/events";
 import { instanceDir } from "@/services/storage/obs-config/paths";
@@ -19,6 +19,8 @@ export function adoptOrRemoveContainer(instance: Instance, containerId: string, 
   return withInstanceLock(instance.id, async () => {
     const current = await getInstanceByIdAdmin(instance.id);
     if (!current || current.container_id) return "skipped";
+    // Queued behind a create that failed and removed this container (SWIRL-448).
+    if ((await getContainerStatus(containerId)) === "not_found") return "skipped";
 
     // Only a pull writes the manifest: neither Docker's recreated bind dir nor a blank OBS has one.
     if (await Bun.file(join(instanceDir(instance.id), ".sync-manifest.json")).exists()) {

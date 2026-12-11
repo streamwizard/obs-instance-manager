@@ -80,6 +80,7 @@ mock.module("@/services/storage/obs-config", () => ({
 
 const { handleContainerDieEvent, handleContainerStartEvent, handlePeerStartEvent } = await import("./event-listener");
 const { reconcileContainers } = await import("./reconcile");
+const { adoptOrRemoveContainer } = await import("./adopt");
 
 const event = (Action: string, id: string, exitCode = "143") =>
   JSON.stringify({ Action, Actor: { ID: id, Attributes: { name: NAME, exitCode } } });
@@ -231,4 +232,14 @@ test("a start of a shared container rejoins the instance networks, other starts 
   await handlePeerStartEvent(JSON.stringify({ Action: "die", Actor: { ID: "abc123", Attributes: { name: "net" } } }));
   expect(calls.networkLists).toBe(1);
   delete process.env.OBS_SHARED_CONTAINERS;
+});
+
+test("adopt skips a container that no longer exists (removed by a failed create)", async () => {
+  await writeConfig();
+  rows[ID] = { ...rows[ID], container_id: null, status: "error" };
+  containerStatus = "not_found";
+
+  expect(await adoptOrRemoveContainer(rows[ID] as any, "gone", "test")).toBe("skipped");
+  expect(calls.updates).toEqual([]);
+  expect(calls.remove).toEqual([]);
 });
