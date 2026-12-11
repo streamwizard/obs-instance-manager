@@ -16,10 +16,10 @@ mock.module("@/clients/streamwizard-api/instances", () => ({
   getInstanceByIdAdmin: async (id: string) => rows[id] ?? null,
 }));
 mock.module("@/services/instances/stop-instance", () => ({
-  stopInstance: async (instance: { id: string }) => {
+  stopInstanceIfCurrent: async (instance: { id: string }) => {
     if (instance.id === "i-boom") throw new Error("docker said no");
     stopped.push(instance.id);
-    return instance;
+    return { stopped: true, row: instance };
   },
 }));
 

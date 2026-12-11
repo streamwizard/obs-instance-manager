@@ -3,7 +3,7 @@
 // fires an event for that last one). rest-api decides who that is; a failed
 // lookup throws, so a rest-api outage stops nothing.
 import { getInstanceByIdAdmin, listUnentitledInstanceIds } from "@/clients/streamwizard-api/instances";
-import { stopInstance } from "@/services/instances/stop-instance";
+import { stopInstanceIfCurrent } from "@/services/instances/stop-instance";
 import { PLAN_SWEEP_INTERVAL_MS } from "@/utils/constants";
 import { log } from "@/utils/logger";
 
@@ -26,7 +26,7 @@ export async function sweepUnentitledInstances(): Promise<string[]> {
     try {
       const instance = await getInstanceByIdAdmin(id);
       if (!instance?.container_id || instance.status !== "running") continue;
-      await stopInstance(instance);
+      if (!(await stopInstanceIfCurrent(instance)).stopped) continue;
       log("info", "stopped instance without an active plan", { instanceId: id, userId: instance.user_id });
       stopped.push(id);
     } catch (err) {
