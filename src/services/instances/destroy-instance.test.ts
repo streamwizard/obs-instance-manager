@@ -55,9 +55,16 @@ test("removes the container named after the instance when container_id was clear
   expect(calls.deleted).toEqual([ID]);
 });
 
-test("uses container_id when it is set", async () => {
-  byName = { id: "other", running: true };
+test("prefers the container found by name over a stale container_id", async () => {
+  // The snapshot is read before the lock (SWIRL-448); the name is current.
+  byName = { id: "current", running: true };
 
+  await destroyInstance({ ...instance, container_id: "stale" });
+
+  expect(calls.remove).toEqual(["current"]);
+});
+
+test("falls back to container_id when nothing is found by name", async () => {
   await destroyInstance({ ...instance, container_id: "known" });
 
   expect(calls.remove).toEqual(["known"]);
