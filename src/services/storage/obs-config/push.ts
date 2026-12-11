@@ -19,17 +19,20 @@ export interface PushOptions {
 }
 
 // Over-quota syncs are flagged, not failed: the warning, and used_storage_bytes
-// above the quota on the row. Shared with pull.ts.
+// above the quota on the row. That column is always what the instance holds --
+// synced files on disk plus keys only in S3 -- not just what fits; the files
+// API's getListing writes the same. Shared with pull.ts.
 export async function flagOverQuota(instanceId: string, what: string, budget: SyncBudget): Promise<void> {
+  const usedBytes = budget.bytes + budget.overBytes;
   log("warn", `obs ${what} past the storage quota, some files not synced`, {
     instanceId,
-    usedBytes: budget.bytes,
+    usedBytes,
     quotaBytes: budget.maxBytes,
     overQuotaFiles: budget.overFiles,
     overQuotaBytes: budget.overBytes,
     files: budget.files,
   });
-  await updateInstance(instanceId, { used_storage_bytes: budget.bytes }).catch((e) =>
+  await updateInstance(instanceId, { used_storage_bytes: usedBytes }).catch((e) =>
     log("warn", "failed to persist used_storage_bytes", { instanceId, error: (e as Error).message }),
   );
 }
@@ -82,7 +85,9 @@ export async function pushObsConfig(
   } finally {
     await saveManifest(instanceId, manifest);
   }
-  if (budget.exceeded) await flagOverQuota(instanceId, "config push", budget);
+  // Only a deleting push sees the real total: autosave still counts files OBS
+  // removed since the last stop, which would flag a user who is within quota.
+  if (deletes && budget.exceeded) await flagOverQuota(instanceId, "config push", budget);
 
   const failed = config.failed + media.failed;
   const changed = config.uploaded + config.deleted + media.uploaded + media.deleted;

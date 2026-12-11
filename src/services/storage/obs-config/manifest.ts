@@ -55,6 +55,15 @@ export async function saveManifest(instanceId: string, manifest: SyncManifest): 
   await rename(tmp, path);
 }
 
+// Bytes of keys a pull left in S3 over the quota (quota.ts fit), until the
+// next deleting push removes them.
+export async function s3OnlyBytes(instanceId: string): Promise<number> {
+  const m = await loadManifest(instanceId);
+  return [...Object.values(m.config), ...Object.values(m.media)]
+    .filter((e) => e.mtimeMs === -1)
+    .reduce((sum, e) => sum + e.size, 0);
+}
+
 export async function hashFile(path: string): Promise<string> {
   const hasher = new Bun.CryptoHasher("sha256");
   for await (const chunk of Bun.file(path).stream()) hasher.update(chunk);

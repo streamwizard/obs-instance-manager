@@ -130,16 +130,21 @@ describe("push quota", () => {
       `${OVERLAY}plugin_config/obs-browser/IndexedDB/a`,
       `${MEDIA}a.mp4`,
     ]);
-    expect(usage).toEqual([8600]);
+    // used_storage_bytes is what the instance holds (16100), so above quota = flag.
+    expect(usage).toEqual([16_100]);
     expect(warnings).toHaveLength(1);
-    expect(warnings[0]!.meta).toMatchObject({ instanceId: ID, usedBytes: 8600, overQuotaFiles: 3, overQuotaBytes: 7500 });
+    expect(warnings[0]!.meta).toMatchObject({ instanceId: ID, usedBytes: 16_100, overQuotaFiles: 3, overQuotaBytes: 7500 });
 
     // Still over next time, and nothing already in S3 is deleted for it.
     reset();
     await pushObsConfig(USER, ID, QUOTA_MB);
     expect(puts).toEqual([]);
     expect(deleted).toEqual([]);
-    expect(usage).toEqual([8600]);
+    expect(usage).toEqual([16_100]);
+
+    // The files API writes the same number.
+    await getListing({ id: ID, storage_quota_mb: QUOTA_MB });
+    expect(usage).toEqual([16_100, 16_100]);
   });
 
   test("what S3 already holds counts first: new config can't take existing media's room", async () => {
@@ -150,7 +155,7 @@ describe("push quota", () => {
     await writeLocal(join(cfgDir, "basic/scenes/Main.json"), 2000);
     await pushObsConfig(USER, ID, QUOTA_MB);
     expect(puts).toEqual([]);
-    expect(warnings[0]!.meta).toMatchObject({ usedBytes: 9000, overQuotaFiles: 1, overQuotaBytes: 2000 });
+    expect(warnings[0]!.meta).toMatchObject({ usedBytes: 11_000, overQuotaFiles: 1, overQuotaBytes: 2000 });
   });
 
   test("a file grown past the budget keeps its old S3 copy", async () => {
@@ -163,7 +168,7 @@ describe("push quota", () => {
     expect(puts).toEqual([]);
     expect(deleted).toEqual([]);
     expect(bucket.get(`${MEDIA}a.mp4`)!.byteLength).toBe(4000);
-    expect(usage).toEqual([4000]);
+    expect(usage).toEqual([11_000]);
   });
 
   test("a file that grows after the scan is uploaded only up to its scanned size", async () => {
@@ -224,14 +229,15 @@ describe("pull quota", () => {
     expect(await has(join(cfgDir, "plugin_config/obs-browser/Local Storage/leveldb/000004.log"))).toBe(false);
     expect(await has(join(mediaDir, "a.mp4"))).toBe(true);
     expect(await has(join(mediaDir, "b.mp4"))).toBe(false);
-    expect(usage).toEqual([7000]);
-    expect(warnings.at(-1)!.meta).toMatchObject({ usedBytes: 7000, overQuotaFiles: 2, overQuotaBytes: 6000 });
+    expect(usage).toEqual([13_000]);
+    expect(warnings.at(-1)!.meta).toMatchObject({ usedBytes: 13_000, overQuotaFiles: 2, overQuotaBytes: 6000 });
     // Not restored, and kept while OBS runs (autosave doesn't delete)...
     expect(bucket.has(`${MEDIA}b.mp4`)).toBe(true);
     reset();
     await pushObsConfig(USER, ID, QUOTA_MB, { deletes: false });
     expect(puts).toEqual([]);
     expect(deleted).toEqual([]);
+    expect(warnings).toEqual([]); // autosave never flags; the final push does
 
     // ...but the final push removes them, so S3 is back within the quota.
     await pushObsConfig(USER, ID, QUOTA_MB);

@@ -65,7 +65,7 @@ export class SyncBudget {
     const tooMany = prevSize === null && this.files + 1 > OBS_SYNC_MAX_FILES;
     if (tooBig || tooMany) {
       this.overFiles++;
-      this.overBytes += size;
+      this.overBytes += delta;
       return false;
     }
     this.bytes += delta;
