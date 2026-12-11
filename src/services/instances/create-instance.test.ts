@@ -12,6 +12,7 @@ process.env.NODE_API_KEY ??= "test";
 let events: string[] = [];
 let created: string | null = null;
 let rowGone = false;
+let createThrows = false;
 let insertedId = "";
 let holdCreate: Promise<void> | null = null;
 let onCreate: () => void = () => {};
@@ -23,6 +24,7 @@ mock.module("@/clients/docker", () => ({
     if (holdCreate) await holdCreate;
     created = "c-1";
     events.push("create");
+    if (createThrows) throw new Error("socket hang up");
     return "c-1";
   },
   startContainer: async () => {},
@@ -87,6 +89,7 @@ beforeEach(() => {
   events = [];
   created = null;
   rowGone = false;
+  createThrows = false;
   holdCreate = null;
   onCreate = () => {};
 });
@@ -128,4 +131,13 @@ test("a failed final update removes the container even when the error-status wri
 
   expect(err).toBeInstanceOf(InstanceProvisionError);
   expect(events).toEqual(["create", "remove:c-1"]);
+});
+
+test("a container made by a createContainer call that then failed is removed by name", async () => {
+  createThrows = true;
+
+  const err = await createInstance("u1", input).catch((e) => e);
+
+  expect(err).toBeInstanceOf(InstanceProvisionError);
+  expect(events).toEqual(["create", "remove:c-1", "update:error"]);
 });

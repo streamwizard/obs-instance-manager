@@ -2,7 +2,7 @@
 // stream-key lookup, config/plugin pull, then container create + start.
 import { countActiveInstances, deleteInstance, insertInstance, updateInstance } from "@/clients/streamwizard-api/instances";
 import { getSubscriptionLimits } from "@/clients/streamwizard-api/subscriptions";
-import { createContainer, removeContainer, startContainer } from "@/clients/docker";
+import { createContainer, findContainerByName, removeContainer, startContainer } from "@/clients/docker";
 import { broadcastLifecycle } from "@/clients/streamwizard-api/events";
 import { refreshNode } from "@/services/cache/node-cache";
 import { pullObsConfig, injectStreamKey, injectObsWsPassword } from "@/services/storage/obs-config";
@@ -11,7 +11,7 @@ import { requireStreamKey } from "@/services/instances/twitch";
 import { issuePluginTokenOrNull } from "@/services/instances/plugin-token";
 import { getInstanceSecrets } from "@/services/cache/instance-secrets-cache";
 import { withInstanceLock } from "@/utils/instance-lock";
-import { debug, log } from "@/utils/logger";
+import { log } from "@/utils/logger";
 import type { CloudObsPlanLimits, Instance } from "@/types";
 
 // A request the node refuses before anything is provisioned (bad
@@ -191,9 +191,15 @@ async function provision(
     log("error", "instance create failed", { instanceId, error: (err as Error).message });
     // Container first: the row may already be gone (deleted mid-create), and
     // a failing status write must not leave a container running with the key.
-    if (containerId) {
-      await removeContainer(containerId).catch((e) =>
-        debug("docker", `cleanup of orphaned container ${containerId} failed: ${(e as Error).message}`),
+    // createContainer can fail after the daemon made the container, so look it up by name too.
+    const orphanId = containerId ?? (await findContainerByName(containerName).catch(() => null))?.id;
+    if (orphanId) {
+      await removeContainer(orphanId).catch((e) =>
+        log("warn", "cleanup of orphaned container failed", {
+          instanceId,
+          containerId: orphanId,
+          error: (e as Error).message,
+        }),
       );
     }
     await updateInstance(instanceId, { status: "error" }).catch((e) =>
