@@ -52,6 +52,7 @@ const send = async (cmd: { constructor: { name: string }; input: any }) => {
 };
 
 mock.module("@/clients/s3", () => ({ s3ForKey: () => ({ send }), S3_BUCKET: "test-bucket" }));
+mock.module("@/clients/streamwizard-api/instances", () => ({ updateInstance: async () => ({}) }));
 
 const {
   pullObsConfig,
@@ -106,11 +107,11 @@ describe("pushObsConfig", () => {
     await writeLocal(join(mediaDir, "intro.mp4"), "video");
     await writeLocal(join(mediaDir, ".upload-abc.tmp"), "partial");
 
-    await pushObsConfig(USER, ID);
+    await pushObsConfig(USER, ID, null);
     expect(ops.put.sort()).toEqual([`${OVERLAY}basic/scenes/Main.json`, `${OVERLAY}global.ini`, `${MEDIA}intro.mp4`]);
 
     resetOps();
-    await pushObsConfig(USER, ID);
+    await pushObsConfig(USER, ID, null);
     expect(ops.put).toEqual([]);
     expect(ops.deleted).toEqual([]);
   });
@@ -118,16 +119,16 @@ describe("pushObsConfig", () => {
   test("a new mtime with identical content is not re-uploaded; changed content is", async () => {
     const scene = join(cfgDir, "basic/scenes/Main.json");
     await writeLocal(scene, '{"a":1}');
-    await pushObsConfig(USER, ID);
+    await pushObsConfig(USER, ID, null);
     resetOps();
 
     const later = new Date(Date.now() + 60_000);
     await utimes(scene, later, later);
-    await pushObsConfig(USER, ID);
+    await pushObsConfig(USER, ID, null);
     expect(ops.put).toEqual([]);
 
     await writeLocal(scene, '{"a":2}');
-    await pushObsConfig(USER, ID);
+    await pushObsConfig(USER, ID, null);
     expect(ops.put).toEqual([`${OVERLAY}basic/scenes/Main.json`]);
     expect(text(`${OVERLAY}basic/scenes/Main.json`)).toBe('{"a":2}');
   });
@@ -135,14 +136,14 @@ describe("pushObsConfig", () => {
   test("mirrors local deletes, except when deletes are off", async () => {
     const scene = join(cfgDir, "basic/scenes/Old.json");
     await writeLocal(scene, "{}");
-    await pushObsConfig(USER, ID);
+    await pushObsConfig(USER, ID, null);
     await rm(scene);
     resetOps();
 
-    await pushObsConfig(USER, ID, { deletes: false });
+    await pushObsConfig(USER, ID, null, { deletes: false });
     expect(ops.deleted).toEqual([]);
 
-    await pushObsConfig(USER, ID);
+    await pushObsConfig(USER, ID, null);
     expect(ops.deleted).toEqual([`${OVERLAY}basic/scenes/Old.json`]);
     expect(bucket.has(`${OVERLAY}basic/scenes/Old.json`)).toBe(false);
   });
@@ -152,18 +153,18 @@ describe("pushObsConfig", () => {
     await writeLocal(join(cfgDir, "user.ini"), "b");
     failPut = (key) => key.endsWith("user.ini");
 
-    await expect(pushObsConfig(USER, ID)).rejects.toThrow("1 file(s) failed");
+    await expect(pushObsConfig(USER, ID, null)).rejects.toThrow("1 file(s) failed");
     expect(ops.put).toEqual([`${OVERLAY}global.ini`]);
 
     failPut = null;
     resetOps();
-    await pushObsConfig(USER, ID);
+    await pushObsConfig(USER, ID, null);
     expect(ops.put).toEqual([`${OVERLAY}user.ini`]);
   });
 
   test("does nothing when the local dir is gone", async () => {
     bucket.set(`${OVERLAY}global.ini`, enc("keep"));
-    await pushObsConfig(USER, ID);
+    await pushObsConfig(USER, ID, null);
     expect(ops.put).toEqual([]);
     expect(ops.deleted).toEqual([]);
     expect(bucket.has(`${OVERLAY}global.ini`)).toBe(true);
@@ -177,31 +178,31 @@ describe("pullObsConfig", () => {
     bucket.set(`${OVERLAY}basic/scenes/Main.json`, enc('{"user":1}'));
     bucket.set(`${MEDIA}intro.mp4`, enc("video"));
 
-    await pullObsConfig(USER, ID);
+    await pullObsConfig(USER, ID, null);
     expect(await Bun.file(join(cfgDir, "basic/profiles/StreamWizard/basic.ini")).text()).toBe("[Video]");
     expect(await Bun.file(join(mediaDir, "intro.mp4")).text()).toBe("video");
 
     resetOps();
-    await pushObsConfig(USER, ID);
+    await pushObsConfig(USER, ID, null);
     expect(ops.put).toEqual([]);
     expect(ops.deleted).toEqual([]);
   });
 
   test("template files go to the overlay only once changed, and are never deleted from it", async () => {
     bucket.set(`${TEMPLATE}basic/scenes/Default.json`, enc("{}"));
-    await pullObsConfig(USER, ID);
+    await pullObsConfig(USER, ID, null);
     resetOps();
 
     await writeLocal(join(cfgDir, "basic/scenes/Default.json"), '{"edited":true}');
-    await pushObsConfig(USER, ID);
+    await pushObsConfig(USER, ID, null);
     expect(ops.put).toEqual([`${OVERLAY}basic/scenes/Default.json`]);
 
     await removeLocalConfig(ID);
     bucket.delete(`${OVERLAY}basic/scenes/Default.json`);
-    await pullObsConfig(USER, ID);
+    await pullObsConfig(USER, ID, null);
     await rm(join(cfgDir, "basic/scenes/Default.json"));
     resetOps();
-    await pushObsConfig(USER, ID);
+    await pushObsConfig(USER, ID, null);
     expect(ops.deleted).toEqual([]);
   });
 
@@ -212,7 +213,7 @@ describe("pullObsConfig", () => {
     bucket.set(`${OVERLAY}basic/profiles/StreamWizard/service.json`, enc("{}"));
     bucket.set(`${MEDIA}.upload-x.tmp`, enc("partial"));
 
-    await pullObsConfig(USER, ID);
+    await pullObsConfig(USER, ID, null);
     expect(ops.deleted.sort()).toEqual(
       [
         `${MEDIA}.upload-x.tmp`,
@@ -229,7 +230,7 @@ describe("pullObsConfig", () => {
     bucket.set(`${OVERLAY}basic/scenes/Main.json`, enc("old"));
     await writeLocal(join(cfgDir, "basic/scenes/Main.json"), "newer");
 
-    await pullObsConfig(USER, ID);
+    await pullObsConfig(USER, ID, null);
     expect(text(`${OVERLAY}basic/scenes/Main.json`)).toBe("newer");
     expect(await Bun.file(join(cfgDir, "basic/scenes/Main.json")).text()).toBe("newer");
   });
@@ -242,7 +243,7 @@ describe("pullObsConfig", () => {
     await writeLocal(join(cfgDir, "basic/profiles/Other/basic.ini"), "[Video] extra");
     failPut = () => true;
 
-    await pullObsConfig(USER, ID);
+    await pullObsConfig(USER, ID, null);
     expect(await Bun.file(join(cfgDir, "basic/scenes/Main.json")).text()).toBe("newer");
     expect(await Bun.file(join(cfgDir, "basic/profiles/StreamWizard/basic.ini")).text()).toBe("[Video] plan");
     expect(await Bun.file(join(cfgDir, "basic/profiles/Other/basic.ini")).exists()).toBe(false);
@@ -251,10 +252,10 @@ describe("pullObsConfig", () => {
 
 describe("single media files", () => {
   test("upload, rename and delete touch only their own keys", async () => {
-    await pullObsConfig(USER, ID);
+    await pullObsConfig(USER, ID, null);
     await writeLocal(join(mediaDir, "a.mp4"), "aaa");
     await writeLocal(join(mediaDir, "big.mp4"), "bbb");
-    await pushObsConfig(USER, ID);
+    await pushObsConfig(USER, ID, null);
     resetOps();
 
     await writeLocal(join(mediaDir, "c.mp4"), "ccc");
@@ -276,7 +277,7 @@ describe("single media files", () => {
 
     // The manifest followed every op, so a full push has nothing left to do.
     resetOps();
-    await pushObsConfig(USER, ID);
+    await pushObsConfig(USER, ID, null);
     expect(ops.put).toEqual([]);
     expect(ops.deleted).toEqual([]);
   });

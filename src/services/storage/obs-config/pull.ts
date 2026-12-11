@@ -6,7 +6,8 @@ import { listObjects } from "@/services/storage/s3-objects";
 import { emptyManifest, saveManifest, type SyncManifest } from "./manifest";
 import { DEFAULT_TEMPLATE, instanceDir, localConfigDir, localMediaDir, pathExists, s3MediaPrefix, s3Prefix, templatePrefix } from "./paths";
 import { downloadPrefix, pruneKeys, splitByPolicy } from "./sync";
-import { pushObsConfig } from "./push";
+import { flagOverQuota, pushObsConfig } from "./push";
+import { quotaBytes, SyncBudget } from "./quota";
 import { removeLocalConfig } from "./cleanup";
 
 // Replaces the local basic/profiles/ with the template's. Wipes first, so if
@@ -29,14 +30,21 @@ async function applyTemplateProfile(instanceId: string, template: string): Promi
 // directory. Always applies the named template as a base layer first so shared
 // assets (default scenes, the plan's profile, etc.) reach every instance
 // automatically. The instance's own config is then overlaid on top, so user
-// changes always win.
-export async function pullObsConfig(userId: string, instanceId: string, template = DEFAULT_TEMPLATE): Promise<void> {
+// changes always win. The user's own config and media are restored only up to
+// storage_quota_mb, config first (see quota.ts); the template layer is ours
+// and doesn't count.
+export async function pullObsConfig(
+  userId: string,
+  instanceId: string,
+  quotaMb: number | null | undefined,
+  template = DEFAULT_TEMPLATE,
+): Promise<void> {
   // A dir left behind by a crash or a failed final push holds changes S3 may
   // not have. Push it first so pulling doesn't clobber it with older state; if
   // S3 can't take it, start from it as-is rather than lose it.
   if (await pathExists(instanceDir(instanceId))) {
     try {
-      await pushObsConfig(userId, instanceId);
+      await pushObsConfig(userId, instanceId, quotaMb);
       await removeLocalConfig(instanceId);
       log("info", "pushed leftover local config before pull", { instanceId });
     } catch (e) {
@@ -81,12 +89,10 @@ export async function pullObsConfig(userId: string, instanceId: string, template
   // Overlay the instance's own config on top. Only policy-synced paths are
   // restored -- notably never basic/profiles/ (plan-owned, from the template
   // above) or plugins/ -- and the rest is pruned from S3.
+  const budget = new SyncBudget(quotaBytes(quotaMb));
   const prefix = s3Prefix(userId, instanceId);
-  const { keep, junk } = splitByPolicy(
-    (await listObjects(prefix)).map((o) => o.key),
-    prefix,
-    isSyncedConfigPath,
-  );
+  const { keep: listed, junk } = splitByPolicy(await listObjects(prefix), prefix, isSyncedConfigPath);
+  const keep = budget.fit(listed, prefix, true);
   await downloadPrefix(keep, prefix, localBase, {
     entries: manifest.config,
     source: "overlay",
@@ -100,23 +106,21 @@ export async function pullObsConfig(userId: string, instanceId: string, template
     log("info", "no instance config in S3, started from template", { userId, instanceId, template, templateFiles: templateKeys.length });
   }
 
-  await pullObsMedia(userId, instanceId, manifest);
+  await pullObsMedia(userId, instanceId, manifest, budget);
   await saveManifest(instanceId, manifest);
+  if (budget.exceeded) await flagOverQuota(instanceId, "config pull", budget);
 }
 
 // Restores whatever the user previously placed in OBS's media folder (see
 // clients/docker.ts's /home/app/media bind mount). No template layer here — media
 // is purely user-owned, unlike config which has a shared default base.
-async function pullObsMedia(userId: string, instanceId: string, manifest: SyncManifest): Promise<void> {
+async function pullObsMedia(userId: string, instanceId: string, manifest: SyncManifest, budget: SyncBudget): Promise<void> {
   const localBase = localMediaDir(instanceId);
   await mkdir(localBase, { recursive: true });
 
   const prefix = s3MediaPrefix(userId, instanceId);
-  const { keep, junk } = splitByPolicy(
-    (await listObjects(prefix)).map((o) => o.key),
-    prefix,
-    isSyncedMediaPath,
-  );
+  const { keep: listed, junk } = splitByPolicy(await listObjects(prefix), prefix, isSyncedMediaPath);
+  const keep = budget.fit(listed, prefix, false);
   await downloadPrefix(keep, prefix, localBase, {
     entries: manifest.media,
     source: "overlay",

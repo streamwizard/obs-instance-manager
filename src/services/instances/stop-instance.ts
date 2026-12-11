@@ -29,7 +29,7 @@ export async function stopInstance(instance: Instance): Promise<Instance> {
         log("warn", "failed to clear stream key before push", { instanceId: id, error: (e as Error).message })
       );
 
-      await persistAndRemoveLocalConfig(instance.user_id, id);
+      await persistAndRemoveLocalConfig(instance.user_id, id, instance.storage_quota_mb);
 
       await removeContainer(containerId).catch((e) =>
         debug("docker", `remove failed for ${id}: ${(e as Error).message}`)

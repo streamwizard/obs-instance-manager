@@ -12,6 +12,15 @@ export const MAX_REQUEST_BODY_BYTES = 10 * 1024 * 1024;
 export const OBS_MEDIA_MAX_FILE_BYTES = Number(process.env.OBS_MEDIA_MAX_FILE_BYTES) || 2 * 1024 * 1024 * 1024; // 2GB
 export const OBS_MEDIA_QUOTA_MB_FALLBACK = Number(process.env.OBS_MEDIA_QUOTA_MB) || 500;
 
+// The container writes the synced media/ and config dirs directly, so the S3
+// sync enforces the same quota (see obs-config/quota.ts). These caps keep one
+// part of it from crowding out the rest: a file count, so millions of tiny
+// files can't cost a request each; obs-browser site storage, which any overlay
+// page can fill without the user noticing; and each other plugin_config/<name>/.
+export const OBS_SYNC_MAX_FILES = 10_000;
+export const OBS_BROWSER_STORAGE_MAX_BYTES = 50 * 1024 * 1024;
+export const OBS_PLUGIN_CONFIG_MAX_BYTES = 20 * 1024 * 1024;
+
 // S3 config push only otherwise happens on a clean /stop, /delete, or a
 // die event -- a hard crash of the manager process or the host itself loses
 // any config changes since the last one of those. This periodic push bounds
