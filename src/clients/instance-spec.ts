@@ -80,7 +80,8 @@ export interface ContainerSpecInput {
   viewerPassword: string;
   // Fresh per container (SWIRL-221); null when rest-api could not issue one.
   // Not in Env (docker inspect would show it): createContainer copies it in
-  // as /run/swl-plugin-token and entrypoint.sh moves it to tmpfs (SWIRL-442).
+  // as /run/swl-plugin-token (SWIRL-442); entrypoint.sh copies it to tmpfs on
+  // every start, so a docker restart keeps it (SWIRL-463).
   pluginToken: string | null;
   memory_mb: number;
   cpu_quota: number;
