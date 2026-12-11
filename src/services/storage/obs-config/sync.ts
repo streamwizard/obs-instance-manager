@@ -100,13 +100,19 @@ export async function scanSection(opts: SyncSectionOptions): Promise<LocalFile[]
 // Charges what S3 already holds for this section, before any section uploads,
 // so new config can't take the room existing media already uses. Tracked files
 // this push is about to delete don't count; template entries aren't in the
-// user's prefix.
+// user's prefix. A file that shrank counts at its new size already, so in
+// either section one file's growth isn't refused before another's shrink.
 export function chargeTracked(budget: SyncBudget, opts: SyncSectionOptions, wanted: LocalFile[] | null): void {
-  const present = wanted && opts.deletes ? new Set(wanted.map((f) => f.rel)) : null;
+  const local = new Map(wanted?.map((f) => [f.rel, f.size]));
   for (const [rel, entry] of Object.entries(opts.entries)) {
-    if (entry.source === "template" || (present && !present.has(rel))) continue;
-    budget.keep(rel, entry.size, opts.capped);
+    const size = local.get(rel);
+    if (entry.source === "template" || (wanted && opts.deletes && size === undefined)) continue;
+    budget.keep(rel, chargedSize(entry, size), opts.capped);
   }
+}
+
+function chargedSize(entry: ManifestEntry, localSize: number | undefined): number {
+  return Math.min(entry.size, localSize ?? entry.size);
 }
 
 // Mirrors one local dir to one S3 prefix, touching only what changed since the
@@ -127,11 +133,14 @@ export async function syncSection(opts: SyncSectionOptions, wanted: LocalFile[] 
     const prev = entries[f.rel];
     if (prev && prev.size === f.size && prev.mtimeMs === f.mtimeMs) {
       stats.skipped++;
-    } else if (budget.take(f.rel, f.size, prev?.source === "overlay" ? prev.size : null, opts.capped)) {
+      continue;
+    }
+    const charged = prev?.source === "overlay" ? chargedSize(prev, f.size) : null;
+    if (budget.take(f.rel, f.size, charged, opts.capped)) {
       changed.push(f);
     } else {
       stats.overQuota++;
-      stats.overQuotaBytes += f.size;
+      stats.overQuotaBytes += f.size - (charged ?? 0);
     }
   }
 

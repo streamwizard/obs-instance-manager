@@ -177,6 +177,20 @@ describe("push quota", () => {
     expect(bucket.get(`${MEDIA}b.mp4`)!.byteLength).toBe(1000);
   });
 
+  test("a shrink anywhere makes room for a growth processed before it", async () => {
+    await writeLocal(join(cfgDir, "basic/scenes/A.json"), 4000);
+    await writeLocal(join(mediaDir, "b.mp4"), 5000);
+    await pushObsConfig(USER, ID, QUOTA_MB);
+    reset();
+
+    // Config goes first: A grows by 2000 only because b shrinks by 2000.
+    await writeLocal(join(cfgDir, "basic/scenes/A.json"), 6000);
+    await writeLocal(join(mediaDir, "b.mp4"), 3000);
+    await pushObsConfig(USER, ID, QUOTA_MB);
+    expect(puts.sort()).toEqual([`${OVERLAY}basic/scenes/A.json`, `${MEDIA}b.mp4`]);
+    expect(warnings).toEqual([]);
+  });
+
   test("the file-count cap holds", async () => {
     for (let i = 0; i < 25; i++) await writeLocal(join(mediaDir, `f${String(i).padStart(2, "0")}.png`), 1);
     await pushObsConfig(USER, ID, QUOTA_MB);
