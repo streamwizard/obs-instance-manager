@@ -71,13 +71,18 @@ files.get("/:id/files/download", async (c) => {
     const { stream, name, size } = await resolveDownload(loaded.instance.id, path);
     // Defence in depth: names are already control-char-free (lexicalClean), but
     // build the header safely anyway.
-    return new Response(stream, {
-      headers: {
-        "Content-Type": "application/octet-stream",
-        "Content-Length": String(size),
-        "Content-Disposition": attachmentDisposition(name),
-      },
-    });
+    const headers = {
+      "Content-Type": "application/octet-stream",
+      "Content-Length": String(size),
+      "Content-Disposition": attachmentDisposition(name),
+    };
+    // Hono serves HEAD from this GET handler and drops the body without
+    // cancelling it, which would leak the open descriptor.
+    if (c.req.method === "HEAD") {
+      await stream.cancel();
+      return new Response(null, { headers });
+    }
+    return new Response(stream, { headers });
   } catch (err) {
     return handleError(err);
   }

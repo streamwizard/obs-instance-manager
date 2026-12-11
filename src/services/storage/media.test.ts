@@ -37,12 +37,6 @@ async function setup(id: string) {
 }
 
 describe("download", () => {
-  test("a symlink at the final name never yields the outside bytes", async () => {
-    const { media, outside } = await setup("dl-link");
-    await symlink(outside, join(media, "a.png"));
-    await expect(resolveDownload("dl-link", "a.png")).rejects.toMatchObject({ status: expect.any(Number) });
-  });
-
   test("the open itself refuses a symlink (O_NOFOLLOW) with 404", async () => {
     const { media, outside } = await setup("dl-nofollow");
     const link = join(media, "b.png");
