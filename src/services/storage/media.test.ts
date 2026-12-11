@@ -10,7 +10,11 @@ const CONFIG_BASE = await mkdtemp(join(tmpdir(), "media-test-"));
 const OUTSIDE = await mkdtemp(join(tmpdir(), "media-outside-"));
 process.env.OBS_CONFIG_BASE = CONFIG_BASE;
 
-mock.module("@/clients/streamwizard-api/instances", () => ({ updateInstance: async () => ({}) }));
+mock.module("@/clients/streamwizard-api/instances", () => ({
+  updateInstance: async () => ({}),
+  // SWIRL-452: the upload commit re-reads the row.
+  getInstanceByIdAdmin: async () => ({ status: "running", container_id: "c1" }),
+}));
 mock.module("@/services/storage/obs-config", () => ({
   localMediaDir: (id: string) => join(CONFIG_BASE, id, "media"),
   pushObsMediaFile: async () => {},
@@ -102,7 +106,7 @@ describe("upload", () => {
       },
     }, { highWaterMark: 0 }); // no eager pull: plant only once uploadFile reads
 
-    await uploadFile({ id: "up-race", user_id: "u", storage_quota_mb: 10 }, "e.png", body, null);
+    await uploadFile({ id: "up-race", user_id: "u", storage_quota_mb: 10, container_id: "c1" }, "e.png", body, null);
 
     expect(planted).toBe(true);
     expect((await lstat(final)).isFile()).toBe(true);
