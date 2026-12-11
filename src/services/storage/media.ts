@@ -11,7 +11,8 @@
 // otherwise write into (or read from) a half-deleted tree.
 import { chown, lstat, mkdir, readdir, rename, rm } from "node:fs/promises";
 import { dirname, join } from "node:path";
-import { deleteObsMediaFile, localMediaDir, moveObsMediaFile, pushObsMediaFile } from "@/services/storage/obs-config";
+import { deleteObsMediaFile, localConfigDir, localMediaDir, moveObsMediaFile, pushObsMediaFile } from "@/services/storage/obs-config";
+import { isSyncedConfigPath } from "@/services/storage/obs-sync-policy";
 import { updateInstance } from "@/clients/streamwizard-api/instances";
 import { withInstanceLock } from "@/utils/instance-lock";
 import { OBS_MEDIA_MAX_FILE_BYTES } from "@/utils/constants";
@@ -73,6 +74,13 @@ async function listFiles(base: string): Promise<MediaFile[]> {
   return files;
 }
 
+// The quota covers the synced OBS config too (obs-config/quota.ts), which the
+// container writes outside this API.
+async function configBytes(instanceId: string): Promise<number> {
+  const files = await listFiles(localConfigDir(instanceId));
+  return files.filter((f) => isSyncedConfigPath(f.path)).reduce((sum, f) => sum + f.size, 0);
+}
+
 function quotaBytes(instance: { storage_quota_mb: number }): number {
   return instance.storage_quota_mb * 1024 * 1024;
 }
@@ -91,7 +99,7 @@ export async function getListing(instance: {
 }): Promise<MediaListing> {
   const base = localMediaDir(instance.id);
   const files = await listFiles(base);
-  const used = files.reduce((sum, f) => sum + f.size, 0);
+  const used = files.reduce((sum, f) => sum + f.size, 0) + (await configBytes(instance.id));
   await syncUsage(instance.id, used);
   return { files, used_bytes: used, quota_bytes: quotaBytes(instance) };
 }
@@ -119,7 +127,7 @@ export async function uploadFile(
     const existing = await listFiles(base);
     const usedExcludingTarget = existing
       .filter((f) => f.path !== toRel(base, abs))
-      .reduce((sum, f) => sum + f.size, 0);
+      .reduce((sum, f) => sum + f.size, 0) + (await configBytes(instance.id));
     const quota = quotaBytes(instance);
 
     if (declaredSize !== null) {
