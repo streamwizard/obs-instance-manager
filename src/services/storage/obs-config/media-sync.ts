@@ -1,29 +1,32 @@
-import { lstat } from "node:fs/promises";
-import { join } from "node:path";
+import type { Stats } from "node:fs";
 import { debug } from "@/utils/logger";
 import { isSyncedMediaPath } from "@/services/storage/obs-sync-policy";
 import { copyObject, deleteKeys, uploadFile } from "@/services/storage/s3-objects";
 import { loadManifest, saveManifest, type SyncManifest } from "./manifest";
-import { localMediaDir, s3MediaPrefix } from "./paths";
+import { s3MediaPrefix } from "./paths";
 
 // ── Single media files (file-manager routes) ────────────────────────────────
 // The media routes change one file at a time under the instance lock, so they
 // sync just that key instead of the whole dir.
+//
+// `src` is the file the caller already opened through verified dir handles
+// (media-paths.ts openFile): `path` is /proc/self/fd/<fd>, never a name under
+// the media dir, which the container could redirect (SWIRL-449).
+export interface MediaSource {
+  path: string;
+  st: Stats;
+}
 
-async function trackMediaFile(manifest: SyncManifest, instanceId: string, relPath: string): Promise<void> {
-  const st = await lstat(join(localMediaDir(instanceId), relPath));
+function trackMediaFile(manifest: SyncManifest, relPath: string, st: Stats): void {
   manifest.media[relPath] = { size: st.size, mtimeMs: st.mtimeMs, hash: "", source: "overlay" };
 }
 
-export async function pushObsMediaFile(userId: string, instanceId: string, relPath: string): Promise<void> {
+export async function pushObsMediaFile(userId: string, instanceId: string, relPath: string, src: MediaSource): Promise<void> {
   if (!isSyncedMediaPath(relPath)) return;
-  const abs = join(localMediaDir(instanceId), relPath);
-  const st = await lstat(abs);
-  if (!st.isFile()) return;
 
-  await uploadFile(`${s3MediaPrefix(userId, instanceId)}${relPath}`, abs, st.size);
+  await uploadFile(`${s3MediaPrefix(userId, instanceId)}${relPath}`, src.path, src.st.size);
   const manifest = await loadManifest(instanceId);
-  await trackMediaFile(manifest, instanceId, relPath);
+  trackMediaFile(manifest, relPath, src.st);
   await saveManifest(instanceId, manifest);
   debug("s3", `pushed media object ${relPath} for instance ${instanceId}`);
 }
@@ -32,21 +35,26 @@ export async function pushObsMediaFile(userId: string, instanceId: string, relPa
 // isn't in S3 yet), then drop the old key so a restart doesn't resurrect the
 // pre-rename file. If this fails midway the manifest still tracks the old
 // name, so the next full push uploads the new one and deletes the old one.
-export async function moveObsMediaFile(userId: string, instanceId: string, fromRel: string, toRel: string): Promise<void> {
+export async function moveObsMediaFile(
+  userId: string,
+  instanceId: string,
+  fromRel: string,
+  toRel: string,
+  src: MediaSource,
+): Promise<void> {
   const prefix = s3MediaPrefix(userId, instanceId);
-  const abs = join(localMediaDir(instanceId), toRel);
 
   try {
     await copyObject(`${prefix}${fromRel}`, `${prefix}${toRel}`);
   } catch (e) {
     debug("s3", `copy failed for ${prefix}${fromRel}, uploading instead: ${(e as Error).message}`);
-    await uploadFile(`${prefix}${toRel}`, abs, (await lstat(abs)).size);
+    await uploadFile(`${prefix}${toRel}`, src.path, src.st.size);
   }
   await deleteKeys([`${prefix}${fromRel}`]);
 
   const manifest = await loadManifest(instanceId);
   delete manifest.media[fromRel];
-  await trackMediaFile(manifest, instanceId, toRel);
+  trackMediaFile(manifest, toRel, src.st);
   await saveManifest(instanceId, manifest);
   debug("s3", `moved media object ${fromRel} -> ${toRel} for instance ${instanceId}`);
 }

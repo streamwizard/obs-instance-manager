@@ -1,5 +1,5 @@
 import { afterAll, beforeEach, describe, expect, mock, test } from "bun:test";
-import { mkdtemp, mkdir, rm, utimes } from "node:fs/promises";
+import { lstat, mkdtemp, mkdir, rm, utimes } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 
@@ -249,6 +249,8 @@ describe("pullObsConfig", () => {
   });
 });
 
+const src = async (path: string) => ({ path, st: await lstat(path) });
+
 describe("single media files", () => {
   test("upload, rename and delete touch only their own keys", async () => {
     await pullObsConfig(USER, ID);
@@ -258,13 +260,13 @@ describe("single media files", () => {
     resetOps();
 
     await writeLocal(join(mediaDir, "c.mp4"), "ccc");
-    await pushObsMediaFile(USER, ID, "c.mp4");
+    await pushObsMediaFile(USER, ID, "c.mp4", await src(join(mediaDir, "c.mp4")));
     expect(ops.put).toEqual([`${MEDIA}c.mp4`]);
 
     resetOps();
     await rm(join(mediaDir, "a.mp4"));
     await writeLocal(join(mediaDir, "renamed.mp4"), "aaa");
-    await moveObsMediaFile(USER, ID, "a.mp4", "renamed.mp4");
+    await moveObsMediaFile(USER, ID, "a.mp4", "renamed.mp4", await src(join(mediaDir, "renamed.mp4")));
     expect(ops.put).toEqual([]);
     expect(ops.copy).toEqual([`${MEDIA}a.mp4->${MEDIA}renamed.mp4`]);
     expect(ops.deleted).toEqual([`${MEDIA}a.mp4`]);
