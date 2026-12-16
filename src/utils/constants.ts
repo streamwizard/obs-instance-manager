@@ -23,6 +23,11 @@ export const CONFIG_AUTOSAVE_INTERVAL_MS = 5 * 60 * 1000;
 // this catches a grant that simply expires, and any stop that didn't land.
 export const PLAN_SWEEP_INTERVAL_MS = 5 * 60 * 1000;
 
+// services/docker/orphan-sweep.ts runs once a day at this hour (UTC) and leaves
+// containers and config dirs younger than the grace alone.
+export const ORPHAN_SWEEP_HOUR_UTC = 3;
+export const ORPHAN_SWEEP_GRACE_MS = 60 * 60 * 1000;
+
 // Parallel S3 requests per sync (one instance's push/pull, or the plugin
 // mirror), and how many instances one autosave pass pushes at once.
 export const S3_SYNC_CONCURRENCY = 8;

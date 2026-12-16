@@ -63,6 +63,8 @@ export async function reconcileContainers(nodeId: string): Promise<void> {
         if (action === "removed") instanceResults.push({ instance_id: unlinked.id, action: "no_change" });
         if (action !== "skipped") continue;
       }
+      // Left for the nightly orphan sweep (orphan-sweep.ts), which confirms the
+      // row is gone before removing anything.
       log("warn", "orphaned container with no matching DB record", {
         containerId: container.Id,
         names: container.Names,

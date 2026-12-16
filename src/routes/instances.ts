@@ -12,7 +12,7 @@ import { mintInstanceTicket } from "@/services/auth/instance-ticket";
 import { selkiesProxy } from "@/services/proxy/selkies-proxy";
 import { createInstance, CreateInstanceError, InstanceProvisionError } from "@/services/instances/create-instance";
 import { stopInstance } from "@/services/instances/stop-instance";
-import { destroyInstance } from "@/services/instances/destroy-instance";
+import { destroyInstance, InstanceStorageWipeError } from "@/services/instances/destroy-instance";
 import { withDockerStatus } from "@/services/instances/instance-status";
 import { restartInstance } from "@/services/instances/instance-lifecycle";
 import { StreamKeyNotGrantedError } from "@/services/instances/twitch";
@@ -168,7 +168,12 @@ instances.delete("/:id", requireScope("instances:delete"), async (c) => {
   const instance = await getInstanceById(id, userId);
   if (!instance) return c.json({ error: "Instance not found" }, 404);
 
-  await destroyInstance(instance);
+  try {
+    await destroyInstance(instance);
+  } catch (err) {
+    if (err instanceof InstanceStorageWipeError) return c.json({ error: err.message }, 503);
+    throw err;
+  }
   return c.json({ success: true });
 });
 

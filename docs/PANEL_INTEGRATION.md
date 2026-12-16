@@ -245,6 +245,36 @@ also skips the probe the relay watches.
 Opened at the top level (no frame), the page shows "Viewer session ended.
 Reopen it from your dashboard." on expiry instead of looping.
 
+## Deleting an instance (and a user's account)
+
+`DELETE /instances/:id` permanently removes one Cloud OBS instance: its
+container, the local config dir on the node, its S3 prefixes
+(`obs-configs/<userId>/<instanceId>/` and `obs-media/<userId>/<instanceId>/`,
+which hold the OBS config, media and possibly the Twitch stream key), and
+finally its `obs_instances` row.
+
+- **Auth:** a node token signed by web-streamwizard with scope
+  `instances:delete`, `sub` = the owner's user id, `iid` = the instance id,
+  `aud` = the instance's node. web-admin uses `DELETE /admin/instances/:id`
+  with `admin:instances` instead.
+- **Responses:** `200 {"success": true}` when everything is gone. `404` when
+  the instance doesn't exist for that owner: treat it as already deleted.
+  `503` when the S3 wipe failed: the row and its files are kept so the call
+  can be retried. Any other `5xx`: retry.
+- **Account deletion:** call it for each of the user's instances, on that
+  instance's node, **before** the user (and so the rows) is deleted. The node
+  only gets storage credentials for rows that still exist, and the lookup is
+  by owner, so once the user is gone the node can no longer wipe the S3
+  files. Stop the account deletion (or retry) if any call fails with a `5xx`.
+
+**Backstops.** Each node runs a nightly sweep at 03:00 UTC
+(`src/services/docker/orphan-sweep.ts`) that removes `obs-instance-<id>`
+containers and `/data/obs-configs/<id>` dirs whose instance row is gone
+(rest-api answers 404; any other error keeps them). It cannot reach S3
+prefixes of deleted rows, so rest-api sweeps orphaned
+`obs-configs/<userId>/` and `obs-media/<userId>/` prefixes with its own
+storage key.
+
 ## Target architecture: nodes hold no real state
 
 Pterodactyl Wings' core design principle is worth adopting wholesale here:

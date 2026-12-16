@@ -6,9 +6,20 @@ import { withInstanceLock } from "@/utils/instance-lock";
 import { debug, log } from "@/utils/logger";
 import type { Instance } from "@/types";
 
+/** The S3 wipe failed; the row is kept so the delete can be retried. */
+export class InstanceStorageWipeError extends Error {
+  constructor() {
+    super("Couldn't delete the instance's stored files. Try again in a moment.");
+    this.name = "InstanceStorageWipeError";
+  }
+}
+
 // Permanent delete: tears down the container (if any), wipes the local config
-// dir and the S3 prefix, then removes the DB row. Container/config cleanup is
-// best-effort so a half-broken instance can still be deleted.
+// dir and the S3 prefix, then removes the DB row. Container and local cleanup
+// are best-effort so a half-broken instance can still be deleted. The S3 wipe
+// is not: rest-api only issues storage credentials while the row exists, so
+// removing the row first would leave the files where this node can never
+// reach them again (GDPR erasure, Art. 17). The caller retries instead.
 export async function destroyInstance(instance: Instance): Promise<void> {
   const id = instance.id;
 
@@ -40,9 +51,12 @@ export async function destroyInstance(instance: Instance): Promise<void> {
       }
     }
 
-    await removeS3Config(instance.user_id, id).catch((e) =>
-      log("warn", "S3 config removal failed", { instanceId: id, error: (e as Error).message })
-    );
+    try {
+      await removeS3Config(instance.user_id, id);
+    } catch (e) {
+      log("error", "S3 config removal failed, keeping the instance row", { instanceId: id, error: (e as Error).message });
+      throw new InstanceStorageWipeError();
+    }
 
     // rest-api tells the owner it was deleted (the row is gone after this).
     await deleteInstance(id);
