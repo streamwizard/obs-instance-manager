@@ -13,6 +13,10 @@ export function templatePrefix(template: string): string {
   return `${TEMPLATES_BASE}${template}/`;
 }
 
+export function configBaseDir(): string {
+  return CONFIG_BASE;
+}
+
 export function instanceDir(instanceId: string): string {
   return join(CONFIG_BASE, instanceId);
 }

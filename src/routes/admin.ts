@@ -14,7 +14,7 @@ import { metricsStreamHandler } from "@/services/metrics/metrics-stream";
 import { proxyRoute } from "@/services/proxy/ws-proxy";
 import { restartInstance } from "@/services/instances/instance-lifecycle";
 import { stopInstance } from "@/services/instances/stop-instance";
-import { destroyInstance } from "@/services/instances/destroy-instance";
+import { destroyInstance, InstanceStorageWipeError } from "@/services/instances/destroy-instance";
 import { StreamKeyNotGrantedError } from "@/services/instances/twitch";
 import { isInstanceLocked } from "@/utils/instance-lock";
 import { KeyedRateLimiter } from "@/utils/rate-limit";
@@ -109,7 +109,12 @@ admin.delete("/instances/:id", requireScope("admin:instances"), async (c) => {
   const instance = await getInstanceByIdAdmin(id);
   if (!instance) return c.json({ error: "Instance not found" }, 404);
 
-  await destroyInstance(instance);
+  try {
+    await destroyInstance(instance);
+  } catch (err) {
+    if (err instanceof InstanceStorageWipeError) return c.json({ error: err.message }, 503);
+    throw err;
+  }
   return c.json({ success: true });
 });
 

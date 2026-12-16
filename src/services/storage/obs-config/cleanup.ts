@@ -19,6 +19,10 @@ export async function removeS3Config(userId: string, instanceId: string): Promis
       continue;
     }
     const deleted = await deleteKeys(keys);
+    // deleteKeys leaves out per-key failures; a partial wipe is a failed wipe.
+    if (deleted.length < keys.length) {
+      throw new Error(`${keys.length - deleted.length} of ${keys.length} S3 ${what} objects not deleted`);
+    }
     log("info", `obs ${what} removed from S3`, { userId, instanceId, files: deleted.length });
   }
 }

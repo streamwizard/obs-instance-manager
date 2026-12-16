@@ -555,7 +555,7 @@ else
 fi
 systemctl enable --now docker >/dev/null
 
-step "nvidia runtime in the Docker daemon"
+step "Docker daemon (nvidia runtime, log rotation)"
 DAEMON_JSON=/etc/docker/daemon.json
 NEEDS_RESTART="false"
 if [ ! -f "$DAEMON_JSON" ]; then
@@ -573,11 +573,33 @@ with open(path, "w") as f:
 PY
   NEEDS_RESTART="true"
 fi
+# Container log rotation. Docker's json-file driver keeps logs forever by
+# default; instance and manager logs carry user and instance ids, so they get
+# a cap (GDPR Art. 5(1)(e), storage limitation). Docker can only rotate by
+# size: 5 files of 20 MB per container is sized for roughly 90 days of
+# normal logging. Only containers created after this see it; instance
+# containers are recreated on every start, and docker-compose.yml sets the
+# same limits on the node's own services. Values an operator already set are kept.
+if ! python3 -c "import json,sys; d=json.load(open(sys.argv[1])); sys.exit(0 if d.get('log-opts',{}).get('max-size') else 1)" "$DAEMON_JSON" 2>/dev/null; then
+  python3 - "$DAEMON_JSON" <<'PY'
+import json, sys
+path = sys.argv[1]
+with open(path) as f:
+    data = json.load(f)
+data.setdefault("log-driver", "json-file")
+opts = data.setdefault("log-opts", {})
+opts.setdefault("max-size", "20m")
+opts.setdefault("max-file", "5")
+with open(path, "w") as f:
+    json.dump(data, f, indent=4)
+PY
+  NEEDS_RESTART="true"
+fi
 if [ "$NEEDS_RESTART" = "true" ]; then
   systemctl restart docker
-  log "Docker restarted to pick up the nvidia runtime."
+  log "Docker restarted to pick up the nvidia runtime and log rotation."
 else
-  log "nvidia runtime already registered."
+  log "nvidia runtime and log rotation already configured."
 fi
 
 step "Tailscale"

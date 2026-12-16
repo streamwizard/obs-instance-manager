@@ -7,6 +7,7 @@ process.env.REST_API_URL ??= "http://127.0.0.1:1";
 process.env.NODE_API_KEY ??= "test";
 
 let byName: { id: string; running: boolean } | null = null;
+let s3Fails = false;
 const calls = { stop: [] as string[], remove: [] as string[], deleted: [] as string[] };
 
 mock.module("@/clients/docker", () => ({
@@ -28,16 +29,19 @@ mock.module("@/clients/streamwizard-api/instances", () => ({
 }));
 mock.module("@/services/storage/obs-config", () => ({
   removeLocalConfig: async () => {},
-  removeS3Config: async () => {},
+  removeS3Config: async () => {
+    if (s3Fails) throw new Error("minio down");
+  },
 }));
 
-const { destroyInstance } = await import("./destroy-instance");
+const { destroyInstance, InstanceStorageWipeError } = await import("./destroy-instance");
 
 const ID = "11111111-2222-4333-8444-555555555555";
 const instance = { id: ID, user_id: "u1", container_name: `obs-instance-${ID}` } as any;
 
 beforeEach(() => {
   byName = null;
+  s3Fails = false;
   calls.stop = [];
   calls.remove = [];
   calls.deleted = [];
@@ -68,4 +72,13 @@ test("still deletes the row when no container exists", async () => {
 
   expect(calls.remove).toEqual([]);
   expect(calls.deleted).toEqual([ID]);
+});
+
+test("keeps the row when the S3 wipe fails, so the delete can be retried", async () => {
+  s3Fails = true;
+
+  await expect(destroyInstance({ ...instance, container_id: "known" })).rejects.toBeInstanceOf(InstanceStorageWipeError);
+
+  expect(calls.remove).toEqual(["known"]);
+  expect(calls.deleted).toEqual([]);
 });
